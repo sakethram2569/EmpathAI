@@ -2,16 +2,15 @@
  * chat.tsx — Main chat screen
  *
  * Changes in this version:
- *  - NEW: ElevenLabs TTS — bot replies are spoken aloud using the voice
- *         selected in persona settings (voiceId saved to Firestore)
- *  - Audio plays after typing delay resolves (same moment message appears)
- *  - Sound stops if user sends a new message while audio is playing
- *  - All previous fixes retained:
- *    · No mood selector, no initial bot message
- *    · Typing dots show immediately on send
- *    · Bot avatar shows photo if useEmojiForBot=false
- *    · Temperature wired into Groq
- *    · Video note feature (tap 🎥 → camera → Groq Vision context → LLM)
+ *  - NEW: Voice auto-play toggle (🔇/🔊) in header — default OFF
+ *         · Tooltip popup near icon on every chat open (fades after 3s)
+ *         · TTS still generated when OFF; user plays manually via ▶ button
+ *  - NEW: Video analysis switched from Gemini → Groq vision model
+ *         · expo-video-thumbnails extracts 6 frames spread across video
+ *         · Frames sent as base64 images to llama-3.2-11b-vision-preview
+ *         · videoMaxDuration capped to 15 seconds
+ *         · GEMINI_API_KEY removed
+ *  - All previous features retained
  */
  
 import { useLocalSearchParams } from "expo-router";
@@ -32,10 +31,10 @@ import {
 import HamburgerMenu from "../components/HamburgerMenu";
 import ScreenWrapper from "../components/ScreenWrapper";
 import * as ImagePicker from "expo-image-picker";
+import * as VideoThumbnails from "expo-video-thumbnails";
  
 const GROQ_API_KEY = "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";
 const ELEVENLABS_API_KEY = "sk_cbed6b3a4bb91fc64e4ab98210660e489f6682811a03ed0d";
-const GEMINI_API_KEY = "AQ.Ab8RN6L8ltjXac3O3osUYcrDOIngio895_a3ANZpjGZcDNUMgQ"; // Must start with AIza... from aistudio.google.com
  
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
@@ -232,117 +231,100 @@ async function speakWithElevenLabs(
 }
  
 // ─────────────────────────────────────────────────────────────────────────────
-// analyzeVideoWithGemini — sends video to Gemini, returns a real description
+// analyzeVideoWithGroq — extracts 6 frames and sends to Groq vision model
 // ─────────────────────────────────────────────────────────────────────────────
-async function analyzeVideoWithGemini(videoUri: string): Promise<string> {
+async function analyzeVideoWithGroq(videoUri: string, durationMs: number): Promise<string> {
   try {
-    // ── Step 1: Get file size and info ────────────────────────────────────────
-    const fileInfo = await FileSystem.getInfoAsync(videoUri);
-    console.log("Gemini: file info =", JSON.stringify(fileInfo));
+    const FRAME_COUNT = 5;
 
-    // ── Step 2: Upload video via Gemini File Upload API ───────────────────────
-    // This handles large files properly — no base64 size limit issues
-    console.log("Gemini: starting file upload...");
-    const uploadRes = await FileSystem.uploadAsync(
-      `https://generativelanguage.googleapis.com/upload/v1beta/files?key=${GEMINI_API_KEY}`,
-      videoUri,
-      {
-        httpMethod: "POST",
-        uploadType: FileSystem.FileSystemUploadType.MULTIPART,
-        fieldName: "file",
-        mimeType: "video/mp4",
-        headers: {
-          "X-Goog-Upload-Protocol": "multipart",
-        },
-      }
+    // ── Step 1: Extract 6 frames spread evenly across the video ──────────────
+    // Avoid t=0 (often black frame) and t=end (may be incomplete)
+    // Spread from 5% to 95% of duration
+    console.log("Groq vision: extracting frames from duration =", durationMs);
+    const framePromises = Array.from({ length: FRAME_COUNT }, (_, i) => {
+      const fraction = 0.05 + (i / (FRAME_COUNT - 1)) * 0.90;
+      const timeMs = Math.floor(fraction * durationMs);
+      return VideoThumbnails.getThumbnailAsync(videoUri, {
+        time: timeMs,
+        quality: 0.6,
+      });
+    });
+
+    const frameResults = await Promise.allSettled(framePromises);
+    const validFrames = frameResults
+      .filter((r): r is PromiseFulfilledResult<VideoThumbnails.VideoThumbnailsResult> =>
+        r.status === "fulfilled"
+      )
+      .map(r => r.value);
+
+    console.log(`Groq vision: got ${validFrames.length} frames`);
+
+    if (validFrames.length === 0) {
+      console.log("Groq vision: no frames extracted");
+      return "The user sent a short video note.";
+    }
+
+    // ── Step 2: Read each frame as base64 ────────────────────────────────────
+    const base64Frames = await Promise.all(
+      validFrames.map(frame =>
+        FileSystem.readAsStringAsync(frame.uri, {
+          encoding: FileSystem.EncodingType.Base64,
+        })
+      )
     );
 
-    console.log("Gemini: upload status =", uploadRes.status);
-    console.log("Gemini: upload body =", uploadRes.body?.slice(0, 300));
+    // ── Step 3: Build Groq vision request with all frames ────────────────────
+    // Each frame becomes an image_url content block
+    const imageBlocks = base64Frames.map(b64 => ({
+      type: "image_url",
+      image_url: {
+        url: `data:image/jpeg;base64,${b64}`,
+      },
+    }));
 
-    if (uploadRes.status !== 200) {
-      console.log("Gemini upload failed:", uploadRes.body);
+    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${GROQ_API_KEY}`,
+      },
+      body: JSON.stringify({
+        model: "meta-llama/llama-4-scout-17b-16e-instruct",
+        max_tokens: 300,
+        messages: [
+          {
+            role: "user",
+            content: [
+              ...imageBlocks,
+              {
+                type: "text",
+                text: "These are frames taken from a short video note. Look at them in sequence and describe in 2-4 sentences what you observe. If a person is visible, describe their expression, body language, and how they appear to be feeling. If it shows a place or environment, describe the setting and its mood or atmosphere. Only describe what is actually visible — do not assume or invent details.",
+              },
+            ],
+          },
+        ],
+      }),
+    });
+
+    console.log("Groq vision: response status =", res.status);
+    const data = await res.json();
+
+    if (!res.ok) {
+      console.log("Groq vision error:", JSON.stringify(data).slice(0, 300));
       return "The user sent a short video note.";
     }
 
-    const uploadData = JSON.parse(uploadRes.body);
-    const fileUri = uploadData?.file?.uri;
-    const fileName = uploadData?.file?.name;
-    console.log("Gemini: uploaded file uri =", fileUri);
+    const description = data.choices?.[0]?.message?.content || "The user sent a short video note.";
+    console.log("Groq vision description:", description);
 
-    if (!fileUri) {
-      console.log("Gemini: no file uri returned");
-      return "The user sent a short video note.";
-    }
-
-    // ── Step 3: Poll until file is ACTIVE (processed by Gemini) ──────────────
-    let fileState = uploadData?.file?.state || "PROCESSING";
-    let pollCount = 0;
-    while (fileState === "PROCESSING" && pollCount < 10) {
-      await new Promise(r => setTimeout(r, 2000));
-      const pollRes = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/${fileName}?key=${GEMINI_API_KEY}`
-      );
-      const pollData = await pollRes.json();
-      fileState = pollData?.state;
-      console.log(`Gemini: poll ${pollCount + 1} — state = ${fileState}`);
-      pollCount++;
-    }
-
-    if (fileState !== "ACTIVE") {
-      console.log("Gemini: file never became ACTIVE, state =", fileState);
-      return "The user sent a short video note.";
-    }
-
-    // ── Step 4: Send file reference to Gemini for analysis ───────────────────
-    console.log("Gemini: sending for analysis...");
-    const analysisRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${GEMINI_API_KEY}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contents: [
-            {
-              parts: [
-                {
-                  file_data: {
-                    mime_type: "video/mp4",
-                    file_uri: fileUri,
-                  },
-                },
-                {
-                  text: "Watch this video and describe exactly what you see in 2-4 sentences. If there is a person visible, describe their expression, body language, and how they seem to be feeling. If there is no person and it is a surroundings or environment video, describe what the place looks like and the overall atmosphere or mood of the scene. Only describe what is actually visible — do not assume or invent details.",
-                },
-              ],
-            },
-          ],
-        }),
-      }
-    );
-
-    console.log("Gemini: analysis status =", analysisRes.status);
-    const analysisData = await analysisRes.json();
-    console.log("Gemini: analysis response =", JSON.stringify(analysisData).slice(0, 500));
-
-    if (!analysisRes.ok) {
-      console.log("Gemini analysis error:", JSON.stringify(analysisData));
-      return "The user sent a short video note.";
-    }
-
-    const description = analysisData?.candidates?.[0]?.content?.parts?.[0]?.text
-      || "The user sent a short video note.";
-    console.log("Gemini final description:", description);
-
-    // ── Step 5: Delete the uploaded file from Gemini servers ─────────────────
-    fetch(
-      `https://generativelanguage.googleapis.com/v1beta/${fileName}?key=${GEMINI_API_KEY}`,
-      { method: "DELETE" }
-    ).catch(() => {});
+    // ── Step 4: Clean up thumbnail files ─────────────────────────────────────
+    validFrames.forEach(frame => {
+      FileSystem.deleteAsync(frame.uri, { idempotent: true }).catch(() => {});
+    });
 
     return description;
   } catch (e) {
-    console.log("Gemini analysis error:", e);
+    console.log("Groq vision error:", e);
     return "The user sent a short video note.";
   }
 }
@@ -385,6 +367,13 @@ export default function Chat() {
  
   // Video note state
   const [processingVideo, setProcessingVideo] = useState(false);
+
+  // Voice auto-play toggle — OFF by default
+  const [autoPlayVoice, setAutoPlayVoice] = useState(false);
+
+  // Tooltip visibility — shown briefly on chat open every time
+  const [showVoiceTooltip, setShowVoiceTooltip] = useState(false);
+  const tooltipOpacity = useRef(new Animated.Value(0)).current;
  
   // Animated dots
   const [dotCount, setDotCount] = useState(1);
@@ -425,7 +414,15 @@ export default function Chat() {
  
   useEffect(() => {
     if (!persona) return;
- 
+
+    // Show voice tooltip briefly every time chat opens
+    setShowVoiceTooltip(true);
+    Animated.sequence([
+      Animated.timing(tooltipOpacity, { toValue: 1, duration: 300, useNativeDriver: true }),
+      Animated.delay(2500),
+      Animated.timing(tooltipOpacity, { toValue: 0, duration: 400, useNativeDriver: true }),
+    ]).start(() => setShowVoiceTooltip(false));
+
     if (resumeSessionId && resumeMood) {
       setSessionId(resumeSessionId);
       loadExistingMessages(resumeSessionId);
@@ -665,27 +662,34 @@ export default function Chat() {
           100,
         );
  
-        // ── Speak the reply with ElevenLabs ─────────────────────────────────
-        // Only if a voice has been selected in persona settings
+        // ── ElevenLabs TTS — generate audio; auto-play only if toggle is ON ───
         const voiceId = persona.voiceId;
-        console.log('TTS voiceId:', voiceId);
+        console.log('TTS voiceId:', voiceId, '| autoPlay:', autoPlayVoice);
         if (voiceId) {
           const result = await speakWithElevenLabs(botReply, voiceId);
           if (result) {
             const { sound, uri } = result;
-            currentSoundRef.current = sound;
+            // Always attach audioUri so the ▶ button shows on the bubble
             setMessages(prev => prev.map(m =>
               m.id === botMessage.id ? { ...m, audioUri: uri } : m
             ));
-            setPlayingMessageId(botMessage.id);
-            sound.setOnPlaybackStatusUpdate((status) => {
-              if (status.isLoaded && status.didJustFinish) {
-                sound.unloadAsync();
-                FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => {});
-                currentSoundRef.current = null;
-                setPlayingMessageId(null);
-              }
-            });
+            if (autoPlayVoice) {
+              // Auto-play: wire up sound ref and playing state
+              currentSoundRef.current = sound;
+              setPlayingMessageId(botMessage.id);
+              sound.setOnPlaybackStatusUpdate((status) => {
+                if (status.isLoaded && status.didJustFinish) {
+                  sound.unloadAsync();
+                  FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => {});
+                  currentSoundRef.current = null;
+                  setPlayingMessageId(null);
+                }
+              });
+            } else {
+              // Not auto-playing — just unload the sound object (audio saved to uri)
+              // User will play manually via ▶ button using toggleMessageAudio
+              sound.unloadAsync().catch(() => {});
+            }
           }
         }
       }, delay);
@@ -708,16 +712,20 @@ export default function Chat() {
  
       const result = await ImagePicker.launchCameraAsync({
         mediaTypes: "videos" as any,
-        videoMaxDuration: 60,
+        videoMaxDuration: 15,
         allowsEditing: true,
       });
  
       if (result.canceled || !result.assets?.[0]) return;
- 
-      const videoUri = result.assets[0].uri;
+
+      const asset = result.assets[0];
+      const videoUri = asset.uri;
+      // duration from ImagePicker is in ms; fallback to 10s if not provided
+      const durationMs = asset.duration ?? 10000;
+
       setProcessingVideo(true);
-      // ── Send video to Gemini for real visual analysis ──────────────────────
-      const videoContext = await analyzeVideoWithGemini(videoUri);
+      // ── Extract frames and analyze with Groq vision ────────────────────────
+      const videoContext = await analyzeVideoWithGroq(videoUri, durationMs);
       setProcessingVideo(false);
       await sendMessage("", videoContext, videoUri);
  
@@ -856,12 +864,33 @@ export default function Chat() {
             ) : null}
           </View>
         </View>
-        <TouchableOpacity
-          style={styles.editBtn}
-          onPress={() => router.push("/persona")}
-        >
-          <Text style={styles.editBtnText}>Edit</Text>
-        </TouchableOpacity>
+        <View style={styles.headerRight}>
+          {/* Voice auto-play toggle */}
+          <View>
+            <TouchableOpacity
+              style={styles.voiceToggleBtn}
+              onPress={() => setAutoPlayVoice(v => !v)}
+              activeOpacity={0.75}
+            >
+              <Text style={styles.voiceToggleIcon}>{autoPlayVoice ? "🔊" : "🔇"}</Text>
+            </TouchableOpacity>
+            {/* Tooltip — fades in/out on chat open */}
+            {showVoiceTooltip && (
+              <Animated.View style={[styles.voiceTooltip, { opacity: tooltipOpacity }]}>
+                <Text style={styles.voiceTooltipText}>
+                  {autoPlayVoice ? "Voice: auto-play on" : "Voice: tap ▶ to play"}
+                </Text>
+                <View style={styles.voiceTooltipArrow} />
+              </Animated.View>
+            )}
+          </View>
+          <TouchableOpacity
+            style={styles.editBtn}
+            onPress={() => router.push("/persona")}
+          >
+            <Text style={styles.editBtnText}>Edit</Text>
+          </TouchableOpacity>
+        </View>
       </View>
  
       {/* Message list */}
@@ -1023,6 +1052,36 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10, paddingVertical: 6,
   },
   audioPlayBtn: { fontSize: 16, color: "#7C9EBF", width: 20, textAlign: "center" },
+
+  // Voice toggle
+  headerRight: { flexDirection: "row", alignItems: "center", gap: 8 },
+  voiceToggleBtn: {
+    width: 36, height: 36, borderRadius: 18,
+    backgroundColor: "#F0F4F8", justifyContent: "center", alignItems: "center",
+  },
+  voiceToggleIcon: { fontSize: 18 },
+  voiceTooltip: {
+    position: "absolute",
+    bottom: -46,
+    right: -8,
+    backgroundColor: "#2D3748",
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    width: 160,
+    zIndex: 100,
+    alignItems: "center",
+  },
+  voiceTooltipText: { color: "#fff", fontSize: 11, textAlign: "center" },
+  voiceTooltipArrow: {
+    position: "absolute",
+    top: -6,
+    right: 18,
+    width: 0, height: 0,
+    borderLeftWidth: 6, borderRightWidth: 6, borderBottomWidth: 6,
+    borderLeftColor: "transparent", borderRightColor: "transparent",
+    borderBottomColor: "#2D3748",
+  },
   audioWaveform: { flex: 1, flexDirection: "row", alignItems: "center", gap: 2, height: 24 },
   audioWaveBar: { width: 2.5, borderRadius: 2, backgroundColor: "#B0C9DC" },
   audioWaveBarActive: { backgroundColor: "#7C9EBF" },
