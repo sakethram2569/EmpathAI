@@ -4,9 +4,10 @@ import { useRouter } from "expo-router";
 import { useRef, useEffect, useState } from "react";
 import { Modal, View, Text, TouchableOpacity, StyleSheet, BackHandler } from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
+import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { auth } from "../firebaseConfig";
 
-const BACKEND_URL = "http://192.168.0.130:8000";
+const BACKEND_URL = "http://192.168.0.107:8000";
 
 export default function RootLayout() {
   const router = useRouter();
@@ -73,38 +74,39 @@ export default function RootLayout() {
   };
 
   return (
-    // SafeAreaProvider MUST wrap the whole app for safe-area-context to work
-    <SafeAreaProvider>
-      <Stack screenOptions={{ headerShown: false }} />
+    <GestureHandlerRootView style={{ flex: 1 }}>
+      <SafeAreaProvider>
+        <Stack screenOptions={{ headerShown: false }} />
 
-      <Modal visible={stressAlert.visible} transparent animationType="fade">
-        <View style={styles.overlay}>
-          <View style={styles.card}>
-            <Text style={styles.emoji}>
-              {stressAlert.label === "High" ? "🔴" : "🟡"}
-            </Text>
-            <Text style={styles.title}>
-              {stressAlert.label === "High"
-                ? "High stress detected"
-                : "You seem a bit stressed"}
-            </Text>
-            <Text style={styles.subtitle}>
-              Your wearable picked up elevated stress levels. Want to talk?
-            </Text>
-            <TouchableOpacity style={styles.btn} onPress={handleGoToChat}>
-              <Text style={styles.btnText}>Yes, let's talk 💬</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              onPress={() =>
-                setStressAlert({ visible: false, label: "", openingMsg: "" })
-              }
-            >
-              <Text style={styles.dismiss}>Not now</Text>
-            </TouchableOpacity>
+        <Modal visible={stressAlert.visible} transparent animationType="fade">
+          <View style={styles.overlay}>
+            <View style={styles.card}>
+              <Text style={styles.emoji}>
+                {stressAlert.label === "High" ? "🔴" : "🟡"}
+              </Text>
+              <Text style={styles.title}>
+                {stressAlert.label === "High"
+                  ? "High stress detected"
+                  : "You seem a bit stressed"}
+              </Text>
+              <Text style={styles.subtitle}>
+                Your wearable picked up elevated stress levels. Want to talk?
+              </Text>
+              <TouchableOpacity style={styles.btn} onPress={handleGoToChat}>
+                <Text style={styles.btnText}>Yes, let's talk 💬</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() =>
+                  setStressAlert({ visible: false, label: "", openingMsg: "" })
+                }
+              >
+                <Text style={styles.dismiss}>Not now</Text>
+              </TouchableOpacity>
+            </View>
           </View>
-        </View>
-      </Modal>
-    </SafeAreaProvider>
+        </Modal>
+      </SafeAreaProvider>
+    </GestureHandlerRootView>
   );
 }
 

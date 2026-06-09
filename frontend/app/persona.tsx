@@ -1,26 +1,52 @@
-import React, { useState, useEffect } from "react";
+/**
+ * persona.tsx
+ *
+ * Changes:
+ *  - REPLACED: expo-speech voice presets → ElevenLabs dynamic voice dropdown + preview
+ *  - Fetches all voices from ElevenLabs /v1/voices API on mount
+ *  - Dropdown selection + "Preview" plays a short audio sample via ElevenLabs TTS
+ *  - Saves voiceId (ElevenLabs voice_id string) to Firestore instead of old preset id
+ *  - FIXED: MediaTypeOptions.Images → MediaType.images (deprecation fix)
+ */
+
+import React, { useState, useEffect, useRef } from "react";
 import {
   View, Text, TextInput, TouchableOpacity, ScrollView,
-  StyleSheet, SafeAreaView, Alert, ActivityIndicator, Image
+  StyleSheet, Alert, ActivityIndicator, Image, Modal, FlatList,
 } from "react-native";
+import Slider from "@react-native-community/slider";
+import { Audio } from "expo-av";
 import { useRouter } from "expo-router";
 import * as ImagePicker from "expo-image-picker";
-import { auth } from "../firebaseConfig";
+import { ref, uploadBytes, getDownloadURL } from "firebase/storage";
+import { auth, storage } from "../firebaseConfig";
 import { savePersona, getPersona } from "../utils/firestoreHelpers";
 import HamburgerMenu from "../components/HamburgerMenu";
+import ScreenWrapper from "../components/ScreenWrapper";
+
+const GROQ_API_KEY = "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";
+const ELEVENLABS_API_KEY = "sk_cbed6b3a4bb91fc64e4ab98210660e489f6682811a03ed0d"; 
 
 const CONVERSATION_GOALS = [
   "Casual chat", "Emotional support", "Vent and be heard",
-  "Intellectual discussion", "Practical advice", "Companionship"
+  "Intellectual discussion", "Practical advice", "Companionship",
 ];
-
 const PERSONALITY_TRAITS = [
   "Warm", "Honest", "Humorous", "Calm", "Direct",
-  "Intellectual", "Nurturing", "Playful", "Empathetic", "Serious"
+  "Intellectual", "Nurturing", "Playful", "Empathetic", "Serious",
 ];
-
 const COMMUNICATION_STYLES = ["Casual", "Formal", "Gentle", "Blunt", "Poetic"];
 const RELATIONSHIP_DYNAMICS = ["Friend", "Mentor", "Companion", "Therapist", "Philosopher", "Custom"];
+
+const PREVIEW_TEXT = "Hey, I'm here for you. Just talk to me, okay?";
+
+// ── ElevenLabs voice type ────────────────────────────────────────────────────
+type ELVoice = {
+  voice_id: string;
+  name: string;
+  labels?: { gender?: string; accent?: string; age?: string; description?: string };
+  preview_url?: string;
+};
 
 export default function Persona() {
   const router = useRouter();
@@ -34,8 +60,6 @@ export default function Persona() {
   const [conversationGoals, setConversationGoals] = useState<string[]>([]);
   const [aboutYou, setAboutYou] = useState("");
   const [additionalInfo, setAdditionalInfo] = useState("");
-  const [userPhoto, setUserPhoto] = useState<string | null>(null);
-  const [userPhotoConsent, setUserPhotoConsent] = useState(false);
 
   // Chatbot Persona
   const [botDescription, setBotDescription] = useState("");
@@ -47,17 +71,154 @@ export default function Persona() {
   const [botAvatar, setBotAvatar] = useState<string | null>(null);
   const [botAvatarEmoji, setBotAvatarEmoji] = useState("🤖");
   const [useEmojiForBot, setUseEmojiForBot] = useState(true);
+  const [uploadingAvatar, setUploadingAvatar] = useState(false);
+
+  // ElevenLabs voices
+  const [voices, setVoices] = useState<ELVoice[]>([]);
+  const [voicesLoading, setVoicesLoading] = useState(false);
+  const [voiceDropdownOpen, setVoiceDropdownOpen] = useState(false);
+  const [selectedVoiceId, setSelectedVoiceId] = useState<string>("");
+  const [selectedVoiceName, setSelectedVoiceName] = useState<string>("Select a voice");
+  const [previewingVoiceId, setPreviewingVoiceId] = useState<string | null>(null);
+  const soundRef = useRef<Audio.Sound | null>(null);
+
+  // Temperature
+  const [temperature, setTemperature] = useState(0.8);
 
   // AI Polish
   const [polishedDescription, setPolishedDescription] = useState("");
   const [showPolishPreview, setShowPolishPreview] = useState(false);
   const [usePolished, setUsePolished] = useState(true);
 
-  const GROQ_API_KEY = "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";
-
   useEffect(() => {
     loadExistingPersona();
+    fetchVoices();
+    return () => {
+      // Cleanup audio on unmount
+      if (soundRef.current) {
+        soundRef.current.unloadAsync();
+      }
+    };
   }, []);
+
+  // ── Fetch voices from ElevenLabs ─────────────────────────────────────────
+  const fetchVoices = async () => {
+    setVoicesLoading(true);
+    try {
+      const res = await fetch("https://api.elevenlabs.io/v1/voices", {
+        headers: { "xi-api-key": ELEVENLABS_API_KEY },
+      });
+      const data = await res.json();
+      console.log("EL voices response status:", res.status);
+      console.log("EL response:", JSON.stringify(data).slice(0, 300));
+      if (!res.ok) {
+        console.log("ElevenLabs API error:", data?.detail?.message || data?.detail || res.status);
+        Alert.alert("Voice load failed", `ElevenLabs error ${res.status}: ${data?.detail?.message || "Check API key"}`);
+        return;
+      }
+      if (data.voices && data.voices.length > 0) {
+        const sorted = [...data.voices].sort((a: ELVoice, b: ELVoice) =>
+          a.name.localeCompare(b.name)
+        );
+        setVoices(sorted);
+      } else {
+        console.log("No voices returned. Full response:", JSON.stringify(data));
+      }
+    } catch (e) {
+      console.log("ElevenLabs voices fetch error:", e);
+      Alert.alert("Voice load failed", "Could not reach ElevenLabs. Check internet connection.");
+    } finally {
+      setVoicesLoading(false);
+    }
+  };
+
+  // ── Preview a voice via ElevenLabs TTS ───────────────────────────────────
+  const previewVoice = async (voice: ELVoice) => {
+    // Stop any currently playing preview
+    if (soundRef.current) {
+      await soundRef.current.stopAsync();
+      await soundRef.current.unloadAsync();
+      soundRef.current = null;
+    }
+
+    // Toggle off if tapping same voice
+    if (previewingVoiceId === voice.voice_id) {
+      setPreviewingVoiceId(null);
+      return;
+    }
+
+    setPreviewingVoiceId(voice.voice_id);
+
+    try {
+      // If ElevenLabs provides a preview_url, use it (free, no char cost)
+      if (voice.preview_url) {
+        await Audio.setAudioModeAsync({ playsInSilentModeIOS: true });
+        const { sound } = await Audio.Sound.createAsync(
+          { uri: voice.preview_url },
+          { shouldPlay: true }
+        );
+        soundRef.current = sound;
+        sound.setOnPlaybackStatusUpdate((status) => {
+          if (status.isLoaded && status.didJustFinish) {
+            setPreviewingVoiceId(null);
+            sound.unloadAsync();
+            soundRef.current = null;
+          }
+        });
+        return;
+      }
+
+      // Fallback: generate TTS for preview text (uses chars from quota)
+      const res = await fetch(
+        `https://api.elevenlabs.io/v1/text-to-speech/${voice.voice_id}`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "xi-api-key": ELEVENLABS_API_KEY,
+          },
+          body: JSON.stringify({
+            text: PREVIEW_TEXT,
+            model_id: "eleven_monolingual_v1",
+            voice_settings: { stability: 0.5, similarity_boost: 0.75 },
+          }),
+        }
+      );
+
+      if (!res.ok) {
+        Alert.alert("Preview failed", "Could not load voice preview.");
+        setPreviewingVoiceId(null);
+        return;
+      }
+
+      // Convert response to base64 URI for expo-av
+      const blob = await res.blob();
+      const reader = new FileReader();
+      reader.onloadend = async () => {
+        const base64 = (reader.result as string).split(",")[1];
+        const uri = `data:audio/mpeg;base64,${base64}`;
+        await Audio.setAudioModeAsync({ playsInSilentModeIOS: true });
+        const { sound } = await Audio.Sound.createAsync(
+          { uri },
+          { shouldPlay: true }
+        );
+        soundRef.current = sound;
+        sound.setOnPlaybackStatusUpdate((status) => {
+          if (status.isLoaded && status.didJustFinish) {
+            setPreviewingVoiceId(null);
+            sound.unloadAsync();
+            soundRef.current = null;
+          }
+        });
+      };
+      reader.readAsDataURL(blob);
+
+    } catch (e) {
+      console.log("Voice preview error:", e);
+      setPreviewingVoiceId(null);
+      Alert.alert("Preview failed", "Could not play voice preview.");
+    }
+  };
 
   const loadExistingPersona = async () => {
     try {
@@ -70,8 +231,6 @@ export default function Persona() {
         setConversationGoals(persona.conversationGoals || []);
         setAboutYou(persona.aboutYou || "");
         setAdditionalInfo(persona.additionalInfo || "");
-        setUserPhoto(persona.userPhoto || null);
-        setUserPhotoConsent(persona.userPhotoConsent || false);
         setBotDescription(persona.botDescription || "");
         setBotTraits(persona.botTraits || []);
         setCommStyle(persona.commStyle || "Casual");
@@ -81,6 +240,12 @@ export default function Persona() {
         setBotAvatar(persona.botAvatar || null);
         setBotAvatarEmoji(persona.botAvatarEmoji || "🤖");
         setUseEmojiForBot(persona.useEmojiForBot ?? true);
+        // Load saved ElevenLabs voice
+        if (persona.voiceId) {
+          setSelectedVoiceId(persona.voiceId);
+          setSelectedVoiceName(persona.voiceName || "Selected voice");
+        }
+        setTemperature(persona.temperature ?? 0.8);
         setPolishedDescription(persona.polishedDescription || "");
         setUsePolished(persona.usePolished ?? true);
       }
@@ -91,55 +256,44 @@ export default function Persona() {
     }
   };
 
-  const toggleGoal = (goal: string) => {
-    setConversationGoals(prev =>
-      prev.includes(goal) ? prev.filter(g => g !== goal) : [...prev, goal]
-    );
-  };
+  const toggleGoal = (goal: string) =>
+    setConversationGoals(prev => prev.includes(goal) ? prev.filter(g => g !== goal) : [...prev, goal]);
 
-  const toggleTrait = (trait: string) => {
-    setBotTraits(prev =>
-      prev.includes(trait) ? prev.filter(t => t !== trait) : [...prev, trait]
-    );
-  };
+  const toggleTrait = (trait: string) =>
+    setBotTraits(prev => prev.includes(trait) ? prev.filter(t => t !== trait) : [...prev, trait]);
 
-  const pickUserPhoto = async () => {
-    const result = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes: ImagePicker.MediaTypeOptions.Images,
-      allowsEditing: true,
-      aspect: [1, 1],
-      quality: 0.5,
-      base64: true,
-    });
-    if (!result.canceled) {
-      setUserPhoto(result.assets[0].uri);
-    }
-  };
-
-  const takeUserPhoto = async () => {
-    const result = await ImagePicker.launchCameraAsync({
-      allowsEditing: true,
-      aspect: [1, 1],
-      quality: 0.5,
-    });
-    if (!result.canceled) {
-      setUserPhoto(result.assets[0].uri);
-    }
-  };
-
+  // ── Bot avatar upload ────────────────────────────────────────────────────
   const pickBotAvatar = async () => {
+    const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (status !== "granted") {
+      Alert.alert("Permission needed", "Please allow photo library access in Settings.");
+      return;
+    }
     const result = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes: ImagePicker.MediaTypeOptions.Images,
-      allowsEditing: true,
-      aspect: [1, 1],
-      quality: 0.5,
+      mediaTypes: ImagePicker.MediaType.images,
+      allowsEditing: true, aspect: [1, 1], quality: 0.7,
     });
-    if (!result.canceled) {
-      setBotAvatar(result.assets[0].uri);
+    if (result.canceled) return;
+    setUploadingAvatar(true);
+    try {
+      const uid = auth.currentUser?.uid;
+      if (!uid) return;
+      const localUri = result.assets[0].uri;
+      const response = await fetch(localUri);
+      const blob = await response.blob();
+      const storageRef = ref(storage, `users/${uid}/botAvatar.jpg`);
+      await uploadBytes(storageRef, blob);
+      const url = await getDownloadURL(storageRef);
+      setBotAvatar(url);
       setUseEmojiForBot(false);
+    } catch (e) {
+      Alert.alert("Upload failed", "Could not upload avatar. Check Firebase Storage rules.");
+    } finally {
+      setUploadingAvatar(false);
     }
   };
 
+  // ── AI Polish ────────────────────────────────────────────────────────────
   const polishDescription = async () => {
     if (!botDescription.trim()) {
       Alert.alert("Missing", "Please describe your chatbot persona first.");
@@ -158,19 +312,18 @@ export default function Persona() {
           messages: [
             {
               role: "system",
-              content: "You are an expert at writing clear, effective system prompts for AI chatbots. Rewrite the user's chatbot persona description into a well-structured, detailed system prompt. Keep the personality and intent intact. Return only the polished prompt, no explanation."
+              content: "You are an expert at writing clear, effective system prompts for AI chatbots. Rewrite the user's chatbot persona description into a well-structured, detailed system prompt. Keep the personality and intent intact. Return only the polished prompt, no explanation.",
             },
             {
               role: "user",
-              content: `Please polish this chatbot persona description:\n\n${botDescription}\n\nAdditional traits: ${botTraits.join(", ")}\nCommunication style: ${commStyle}\nRelationship dynamic: ${relationship}\nDo NOT: ${botDoNot}`
-            }
+              content: `Please polish this chatbot persona description:\n\n${botDescription}\n\nAdditional traits: ${botTraits.join(", ")}\nCommunication style: ${commStyle}\nRelationship dynamic: ${relationship}\nDo NOT: ${botDoNot}`,
+            },
           ],
           max_tokens: 500,
         }),
       });
       const data = await response.json();
-      const polished = data.choices?.[0]?.message?.content || "";
-      setPolishedDescription(polished);
+      setPolishedDescription(data.choices?.[0]?.message?.content || "");
       setShowPolishPreview(true);
     } catch (e) {
       Alert.alert("Error", "Could not polish description. Check your API key.");
@@ -179,6 +332,7 @@ export default function Persona() {
     }
   };
 
+  // ── Save ─────────────────────────────────────────────────────────────────
   const handleSave = async () => {
     if (!personaName.trim()) {
       Alert.alert("Missing", "Please give your persona a name.");
@@ -188,25 +342,24 @@ export default function Persona() {
     try {
       const userId = auth.currentUser?.uid;
       if (!userId) return;
-
       if (!showPolishPreview && botDescription.trim()) {
         await polishDescription();
         setSaving(false);
         return;
       }
-
-      const personaData = {
+      await savePersona(userId, {
         personaName, userNickname, conversationGoals,
-        aboutYou, additionalInfo, userPhoto, userPhotoConsent,
+        aboutYou, additionalInfo,
         botDescription, botTraits, commStyle, relationship,
-        botDoNot, botOther, botAvatar, botAvatarEmoji,
-        useEmojiForBot, polishedDescription, usePolished,
-      };
-
-      await savePersona(userId, personaData);
+        botDoNot, botOther, botAvatar, botAvatarEmoji, useEmojiForBot,
+        voiceId: selectedVoiceId,
+        voiceName: selectedVoiceName,
+        temperature,
+        polishedDescription, usePolished,
+      });
       Alert.alert("Saved!", "Your companion is ready.", [
-        { text: "Start Chatting", onPress: () => router.push("/chat") },
-        { text: "Stay Here" }
+        { text: "Start Chatting", onPress: () => router.replace("/chat") },
+        { text: "Stay Here" },
       ]);
     } catch (e) {
       Alert.alert("Error", "Could not save. Try again.");
@@ -223,11 +376,29 @@ export default function Persona() {
     );
   }
 
+  const tempLabel = temperature < 0.5
+    ? "Very Predictable"
+    : temperature < 0.9
+    ? "Balanced"
+    : temperature < 1.2
+    ? "Creative"
+    : "Very Creative";
+
+  // ── Voice label helper ───────────────────────────────────────────────────
+  const getVoiceSubtitle = (v: ELVoice) => {
+    const parts = [];
+    if (v.labels?.gender) parts.push(v.labels.gender);
+    if (v.labels?.accent) parts.push(v.labels.accent);
+    if (v.labels?.age) parts.push(v.labels.age);
+    return parts.join(" · ") || v.labels?.description || "";
+  };
+
   return (
-    <SafeAreaView style={styles.safe}>
+    <ScreenWrapper statusBarStyle="dark-content" bg="#F0F4F8">
       <View style={styles.header}>
-        <Text style={styles.headerTitle}>My Companion</Text>
         <HamburgerMenu />
+        <Text style={styles.headerTitle}>My Companion</Text>
+        <View style={{ width: 36 }} />
       </View>
 
       <ScrollView style={styles.scroll} showsVerticalScrollIndicator={false}>
@@ -244,11 +415,10 @@ export default function Persona() {
           />
         </View>
 
-        {/* Section A - About You */}
+        {/* A — About You */}
         <View style={styles.sectionHeader}>
           <Text style={styles.sectionHeaderText}>A — About You</Text>
         </View>
-
         <View style={styles.section}>
           <Text style={styles.label}>How should the chatbot address you?</Text>
           <TextInput
@@ -281,8 +451,7 @@ export default function Persona() {
             placeholderTextColor="#90A4AE"
             value={aboutYou}
             onChangeText={setAboutYou}
-            multiline
-            numberOfLines={4}
+            multiline numberOfLines={4}
           />
 
           <Text style={styles.label}>Additional information (optional)</Text>
@@ -292,48 +461,14 @@ export default function Persona() {
             placeholderTextColor="#90A4AE"
             value={additionalInfo}
             onChangeText={setAdditionalInfo}
-            multiline
-            numberOfLines={3}
+            multiline numberOfLines={3}
           />
-
-          {/* User Photo */}
-          <Text style={styles.label}>Your photo (optional)</Text>
-          <Text style={styles.sublabel}>
-            We'll use this to personalize your experience. Your photo stays on your device.
-          </Text>
-          <View style={styles.consentRow}>
-            <TouchableOpacity
-              style={[styles.consentToggle, userPhotoConsent && styles.consentToggleOn]}
-              onPress={() => setUserPhotoConsent(!userPhotoConsent)}
-            >
-              <Text style={styles.consentToggleText}>
-                {userPhotoConsent ? "✓ I consent" : "Tap to consent"}
-              </Text>
-            </TouchableOpacity>
-          </View>
-
-          {userPhotoConsent && (
-            <View style={styles.photoRow}>
-              {userPhoto && (
-                <Image source={{ uri: userPhoto }} style={styles.photoPreview} />
-              )}
-              <View style={styles.photoButtons}>
-                <TouchableOpacity style={styles.photoBtn} onPress={takeUserPhoto}>
-                  <Text style={styles.photoBtnText}>📷 Take Photo</Text>
-                </TouchableOpacity>
-                <TouchableOpacity style={styles.photoBtn} onPress={pickUserPhoto}>
-                  <Text style={styles.photoBtnText}>🖼 Upload Photo</Text>
-                </TouchableOpacity>
-              </View>
-            </View>
-          )}
         </View>
 
-        {/* Section B - Chatbot Persona */}
+        {/* B — Chatbot Persona */}
         <View style={styles.sectionHeader}>
           <Text style={styles.sectionHeaderText}>B — Your Chatbot Persona</Text>
         </View>
-
         <View style={styles.section}>
           <Text style={styles.label}>What kind of chatbot do you want to talk to?</Text>
           <TextInput
@@ -342,8 +477,7 @@ export default function Persona() {
             placeholderTextColor="#90A4AE"
             value={botDescription}
             onChangeText={e => { setBotDescription(e); setShowPolishPreview(false); }}
-            multiline
-            numberOfLines={4}
+            multiline numberOfLines={4}
           />
 
           <Text style={styles.label}>Personality traits</Text>
@@ -363,15 +497,13 @@ export default function Persona() {
 
           <Text style={styles.label}>Communication style</Text>
           <View style={styles.tagContainer}>
-            {COMMUNICATION_STYLES.map(style => (
+            {COMMUNICATION_STYLES.map(s => (
               <TouchableOpacity
-                key={style}
-                style={[styles.tag, commStyle === style && styles.tagSelected]}
-                onPress={() => setCommStyle(style)}
+                key={s}
+                style={[styles.tag, commStyle === s && styles.tagSelected]}
+                onPress={() => setCommStyle(s)}
               >
-                <Text style={[styles.tagText, commStyle === style && styles.tagTextSelected]}>
-                  {style}
-                </Text>
+                <Text style={[styles.tagText, commStyle === s && styles.tagTextSelected]}>{s}</Text>
               </TouchableOpacity>
             ))}
           </View>
@@ -384,9 +516,7 @@ export default function Persona() {
                 style={[styles.tag, relationship === rel && styles.tagSelected]}
                 onPress={() => setRelationship(rel)}
               >
-                <Text style={[styles.tagText, relationship === rel && styles.tagTextSelected]}>
-                  {rel}
-                </Text>
+                <Text style={[styles.tagText, relationship === rel && styles.tagTextSelected]}>{rel}</Text>
               </TouchableOpacity>
             ))}
           </View>
@@ -398,8 +528,7 @@ export default function Persona() {
             placeholderTextColor="#90A4AE"
             value={botDoNot}
             onChangeText={setBotDoNot}
-            multiline
-            numberOfLines={3}
+            multiline numberOfLines={3}
           />
 
           <Text style={styles.label}>Any other description</Text>
@@ -409,8 +538,7 @@ export default function Persona() {
             placeholderTextColor="#90A4AE"
             value={botOther}
             onChangeText={setBotOther}
-            multiline
-            numberOfLines={3}
+            multiline numberOfLines={3}
           />
 
           {/* Bot Avatar */}
@@ -434,7 +562,7 @@ export default function Persona() {
             <View>
               <Text style={styles.sublabel}>Pick an emoji for your companion:</Text>
               <View style={styles.emojiRow}>
-                {["🤖", "😊", "🦋", "🌙", "⭐", "🌸", "🦁", "🐶", "🧙", "👾"].map(emoji => (
+                {["🤖","😊","🦋","🌙","⭐","🌸","🦁","🐶","🧙","👾"].map(emoji => (
                   <TouchableOpacity
                     key={emoji}
                     style={[styles.emojiBtn, botAvatarEmoji === emoji && styles.emojiBtnSelected]}
@@ -447,14 +575,105 @@ export default function Persona() {
             </View>
           ) : (
             <View style={styles.photoRow}>
-              {botAvatar && (
-                <Image source={{ uri: botAvatar }} style={styles.photoPreview} />
+              {uploadingAvatar ? (
+                <ActivityIndicator color="#7C9EBF" />
+              ) : botAvatar ? (
+                <>
+                  <Image source={{ uri: botAvatar }} style={styles.photoPreview} />
+                  <TouchableOpacity style={styles.photoBtn} onPress={pickBotAvatar}>
+                    <Text style={styles.photoBtnText}>🔄 Change</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.photoBtn}
+                    onPress={() => { setBotAvatar(null); setUseEmojiForBot(true); }}
+                  >
+                    <Text style={styles.photoBtnText}>🗑 Remove</Text>
+                  </TouchableOpacity>
+                </>
+              ) : (
+                <TouchableOpacity style={styles.photoBtn} onPress={pickBotAvatar}>
+                  <Text style={styles.photoBtnText}>🖼 Upload Avatar</Text>
+                </TouchableOpacity>
               )}
-              <TouchableOpacity style={styles.photoBtn} onPress={pickBotAvatar}>
-                <Text style={styles.photoBtnText}>🖼 Upload Avatar</Text>
-              </TouchableOpacity>
             </View>
           )}
+        </View>
+
+        {/* C — Voice (ElevenLabs) */}
+        <View style={styles.sectionHeader}>
+          <Text style={styles.sectionHeaderText}>C — Chatbot Voice</Text>
+        </View>
+        <View style={styles.section}>
+          <Text style={styles.sublabel}>
+            Choose a voice for your companion. Select from the dropdown, then tap Preview to hear it.
+          </Text>
+
+          {/* Dropdown trigger */}
+          <TouchableOpacity
+            style={styles.dropdownTrigger}
+            onPress={() => setVoiceDropdownOpen(true)}
+            activeOpacity={0.8}
+          >
+            <Text style={styles.dropdownTriggerText}>
+              {selectedVoiceName}
+            </Text>
+            <Text style={styles.dropdownArrow}>▾</Text>
+          </TouchableOpacity>
+
+          {/* Preview button — only shown after a voice is selected */}
+          {selectedVoiceId ? (
+            <TouchableOpacity
+              style={[
+                styles.previewSelectedBtn,
+                previewingVoiceId === selectedVoiceId && styles.previewSelectedBtnActive,
+              ]}
+              onPress={() => {
+                const v = voices.find(v => v.voice_id === selectedVoiceId);
+                if (v) previewVoice(v);
+              }}
+              disabled={voicesLoading}
+            >
+              <Text style={styles.previewSelectedBtnText}>
+                {previewingVoiceId === selectedVoiceId ? "⏹ Stop Preview" : "▶ Preview Voice"}
+              </Text>
+            </TouchableOpacity>
+          ) : null}
+
+          {voicesLoading && (
+            <View style={styles.voicesLoadingRow}>
+              <ActivityIndicator size="small" color="#7C9EBF" />
+              <Text style={styles.voicesLoadingText}>Loading voices...</Text>
+            </View>
+          )}
+        </View>
+
+        {/* D — Response Creativity */}
+        <View style={styles.sectionHeader}>
+          <Text style={styles.sectionHeaderText}>D — Response Creativity</Text>
+        </View>
+        <View style={styles.section}>
+          <Text style={styles.sublabel}>
+            Controls how creative or predictable the chatbot's replies are.
+          </Text>
+          <View style={styles.sliderRow}>
+            <Text style={styles.sliderEdge}>Predictable</Text>
+            <Slider
+              style={styles.slider}
+              minimumValue={0.1}
+              maximumValue={1.5}
+              step={0.1}
+              value={temperature}
+              onValueChange={setTemperature}
+              minimumTrackTintColor="#7C9EBF"
+              maximumTrackTintColor="#CBD5E0"
+              thumbTintColor="#7C9EBF"
+            />
+            <Text style={styles.sliderEdge}>Creative</Text>
+          </View>
+          <View style={styles.sliderLabelRow}>
+            <Text style={styles.sliderValue}>{temperature.toFixed(1)}</Text>
+            <Text style={styles.sliderLabelText}>{tempLabel}</Text>
+          </View>
         </View>
 
         {/* AI Polish Preview */}
@@ -468,8 +687,7 @@ export default function Persona() {
               style={styles.textArea}
               value={polishedDescription}
               onChangeText={setPolishedDescription}
-              multiline
-              numberOfLines={6}
+              multiline numberOfLines={6}
             />
             <View style={styles.toggleRow}>
               <Text style={styles.label}>Use polished version?</Text>
@@ -495,9 +713,13 @@ export default function Persona() {
           </View>
         )}
 
-        {/* Save Button */}
+        {/* Save */}
         <View style={styles.saveSection}>
-          <TouchableOpacity style={styles.saveButton} onPress={handleSave} disabled={saving || polishing}>
+          <TouchableOpacity
+            style={styles.saveButton}
+            onPress={handleSave}
+            disabled={saving || polishing}
+          >
             {saving || polishing ? (
               <ActivityIndicator color="#fff" />
             ) : (
@@ -510,30 +732,103 @@ export default function Persona() {
 
         <View style={{ height: 40 }} />
       </ScrollView>
-    </SafeAreaView>
+
+      {/* ── Voice Dropdown Modal ─────────────────────────────────────────── */}
+      <Modal
+        visible={voiceDropdownOpen}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setVoiceDropdownOpen(false)}
+      >
+        <View style={styles.modalOverlay}>
+          <TouchableOpacity
+            style={StyleSheet.absoluteFillObject}
+            onPress={() => setVoiceDropdownOpen(false)}
+          />
+          <View style={styles.modalSheet}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>Choose a Voice</Text>
+              <TouchableOpacity onPress={() => setVoiceDropdownOpen(false)}>
+                <Text style={styles.modalClose}>✕</Text>
+              </TouchableOpacity>
+            </View>
+
+            {voicesLoading ? (
+              <View style={styles.modalLoading}>
+                <ActivityIndicator color="#7C9EBF" size="large" />
+                <Text style={styles.voicesLoadingText}>Fetching voices...</Text>
+              </View>
+            ) : (
+              <FlatList
+                data={voices}
+                keyExtractor={item => item.voice_id}
+                contentContainerStyle={{ paddingBottom: 20 }}
+                renderItem={({ item }) => {
+                  const isSelected = selectedVoiceId === item.voice_id;
+                  const isPreviewing = previewingVoiceId === item.voice_id;
+                  const subtitle = getVoiceSubtitle(item);
+                  return (
+                    <TouchableOpacity
+                      style={[styles.voiceRow, isSelected && styles.voiceRowSelected]}
+                      onPress={() => {
+                        setSelectedVoiceId(item.voice_id);
+                        setSelectedVoiceName(item.name);
+                        setVoiceDropdownOpen(false);
+                      }}
+                      activeOpacity={0.75}
+                    >
+                      <View style={styles.voiceRowInfo}>
+                        <Text style={[styles.voiceRowName, isSelected && styles.voiceRowNameSelected]}>
+                          {item.name}
+                          {isSelected ? " ✓" : ""}
+                        </Text>
+                        {subtitle ? (
+                          <Text style={styles.voiceRowSubtitle}>{subtitle}</Text>
+                        ) : null}
+                      </View>
+                      <TouchableOpacity
+                        style={[styles.inlinePreviewBtn, isPreviewing && styles.inlinePreviewBtnActive]}
+                        onPress={(e) => {
+                          e.stopPropagation();
+                          previewVoice(item);
+                        }}
+                      >
+                        <Text style={styles.inlinePreviewBtnText}>
+                          {isPreviewing ? "⏹" : "▶"}
+                        </Text>
+                      </TouchableOpacity>
+                    </TouchableOpacity>
+                  );
+                }}
+              />
+            )}
+          </View>
+        </View>
+      </Modal>
+    </ScreenWrapper>
   );
 }
 
 const styles = StyleSheet.create({
-  safe: { flex: 1, backgroundColor: "#F0F4F8" },
   header: {
     flexDirection: "row", justifyContent: "space-between",
-    alignItems: "center", paddingHorizontal: 20, paddingVertical: 14,
+    alignItems: "center", paddingHorizontal: 16, paddingVertical: 14,
     backgroundColor: "#fff", borderBottomWidth: 1, borderBottomColor: "#E2E8F0",
   },
   headerTitle: { fontSize: 20, fontWeight: "bold", color: "#7C9EBF" },
   scroll: { flex: 1 },
   sectionHeader: {
-    backgroundColor: "#7C9EBF", paddingHorizontal: 20, paddingVertical: 10, marginTop: 12,
+    backgroundColor: "#7C9EBF", paddingHorizontal: 20,
+    paddingVertical: 10, marginTop: 12,
   },
   sectionHeaderText: { color: "#fff", fontWeight: "700", fontSize: 14, letterSpacing: 0.5 },
   section: { backgroundColor: "#fff", paddingHorizontal: 20, paddingVertical: 20 },
   sectionTitle: { fontSize: 16, fontWeight: "700", color: "#2D3748", marginBottom: 12 },
   label: { fontSize: 14, fontWeight: "600", color: "#2D3748", marginTop: 16, marginBottom: 6 },
-  sublabel: { fontSize: 12, color: "#718096", marginBottom: 8 },
+  sublabel: { fontSize: 12, color: "#718096", marginBottom: 10, lineHeight: 18 },
   input: {
-    backgroundColor: "#F0F4F8", borderRadius: 10, padding: 12,
-    fontSize: 14, color: "#2D3748",
+    backgroundColor: "#F0F4F8", borderRadius: 10,
+    padding: 12, fontSize: 14, color: "#2D3748",
   },
   textArea: {
     backgroundColor: "#F0F4F8", borderRadius: 10, padding: 12,
@@ -547,16 +842,8 @@ const styles = StyleSheet.create({
   tagSelected: { backgroundColor: "#7C9EBF", borderColor: "#7C9EBF" },
   tagText: { fontSize: 13, color: "#4A5568" },
   tagTextSelected: { color: "#fff", fontWeight: "600" },
-  consentRow: { marginVertical: 8 },
-  consentToggle: {
-    paddingHorizontal: 16, paddingVertical: 8, borderRadius: 8,
-    backgroundColor: "#E2E8F0", alignSelf: "flex-start",
-  },
-  consentToggleOn: { backgroundColor: "#A8D5BA" },
-  consentToggleText: { fontSize: 13, fontWeight: "600", color: "#2D3748" },
-  photoRow: { flexDirection: "row", alignItems: "center", gap: 12, marginTop: 8 },
+  photoRow: { flexDirection: "row", alignItems: "center", gap: 12, marginTop: 8, flexWrap: "wrap" },
   photoPreview: { width: 60, height: 60, borderRadius: 30 },
-  photoButtons: { flexDirection: "row", gap: 8 },
   photoBtn: {
     paddingHorizontal: 12, paddingVertical: 8, backgroundColor: "#F0F4F8",
     borderRadius: 8, borderWidth: 1, borderColor: "#CBD5E0",
@@ -564,30 +851,95 @@ const styles = StyleSheet.create({
   photoBtnText: { fontSize: 13, color: "#4A5568" },
   avatarRow: { flexDirection: "row", gap: 10, marginTop: 8 },
   avatarOption: {
-    flex: 1, paddingVertical: 10, borderRadius: 8, borderWidth: 1.5,
-    borderColor: "#CBD5E0", alignItems: "center",
+    flex: 1, paddingVertical: 10, borderRadius: 8,
+    borderWidth: 1.5, borderColor: "#CBD5E0", alignItems: "center",
   },
   avatarOptionSelected: { borderColor: "#7C9EBF", backgroundColor: "#EBF4FF" },
   avatarOptionText: { fontSize: 13, fontWeight: "600", color: "#4A5568" },
   emojiRow: { flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 8 },
   emojiBtn: {
     width: 44, height: 44, borderRadius: 22, backgroundColor: "#F0F4F8",
-    justifyContent: "center", alignItems: "center", borderWidth: 1.5, borderColor: "#E2E8F0",
+    justifyContent: "center", alignItems: "center",
+    borderWidth: 1.5, borderColor: "#E2E8F0",
   },
   emojiBtnSelected: { borderColor: "#7C9EBF", backgroundColor: "#EBF4FF" },
   emojiText: { fontSize: 22 },
+
+  // Voice dropdown
+  dropdownTrigger: {
+    flexDirection: "row", justifyContent: "space-between", alignItems: "center",
+    backgroundColor: "#F0F4F8", borderRadius: 10, padding: 14,
+    borderWidth: 1.5, borderColor: "#CBD5E0", marginTop: 4,
+  },
+  dropdownTriggerText: { fontSize: 15, color: "#2D3748", fontWeight: "500", flex: 1 },
+  dropdownArrow: { fontSize: 18, color: "#718096" },
+  previewSelectedBtn: {
+    marginTop: 12, paddingVertical: 10, borderRadius: 10,
+    backgroundColor: "#EBF4FF", borderWidth: 1.5, borderColor: "#7C9EBF",
+    alignItems: "center",
+  },
+  previewSelectedBtnActive: { backgroundColor: "#FFF3CD", borderColor: "#F6AD55" },
+  previewSelectedBtnText: { fontSize: 14, fontWeight: "600", color: "#7C9EBF" },
+  voicesLoadingRow: { flexDirection: "row", alignItems: "center", gap: 8, marginTop: 10 },
+  voicesLoadingText: { fontSize: 13, color: "#718096" },
+
+  // Slider
+  sliderRow: { flexDirection: "row", alignItems: "center", gap: 8, marginTop: 12 },
+  sliderEdge: { fontSize: 11, color: "#A0AEC0", width: 72, textAlign: "center" },
+  slider: { flex: 1 },
+  sliderLabelRow: {
+    flexDirection: "row", justifyContent: "center",
+    alignItems: "center", gap: 8, marginTop: 6,
+  },
+  sliderValue: { fontSize: 20, fontWeight: "800", color: "#7C9EBF" },
+  sliderLabelText: { fontSize: 14, color: "#718096" },
   toggleRow: { marginTop: 12 },
   toggleOptions: { flexDirection: "row", gap: 10, marginTop: 8 },
   toggleBtn: {
-    flex: 1, paddingVertical: 10, borderRadius: 8, borderWidth: 1.5,
-    borderColor: "#CBD5E0", alignItems: "center",
+    flex: 1, paddingVertical: 10, borderRadius: 8,
+    borderWidth: 1.5, borderColor: "#CBD5E0", alignItems: "center",
   },
   toggleBtnSelected: { borderColor: "#7C9EBF", backgroundColor: "#EBF4FF" },
   toggleBtnText: { fontSize: 13, fontWeight: "600", color: "#4A5568" },
   toggleBtnTextSelected: { color: "#7C9EBF" },
   saveSection: { padding: 20 },
   saveButton: {
-    backgroundColor: "#7C9EBF", borderRadius: 12, padding: 16, alignItems: "center",
+    backgroundColor: "#7C9EBF", borderRadius: 12,
+    padding: 16, alignItems: "center",
   },
   saveButtonText: { color: "#fff", fontSize: 16, fontWeight: "600" },
+
+  // Voice modal
+  modalOverlay: {
+    flex: 1, backgroundColor: "rgba(0,0,0,0.5)", justifyContent: "flex-end",
+  },
+  modalSheet: {
+    backgroundColor: "#fff", borderTopLeftRadius: 20, borderTopRightRadius: 20,
+    maxHeight: "75%", paddingBottom: 0,
+  },
+  modalHeader: {
+    flexDirection: "row", justifyContent: "space-between", alignItems: "center",
+    paddingHorizontal: 20, paddingVertical: 16,
+    borderBottomWidth: 1, borderBottomColor: "#E2E8F0",
+  },
+  modalTitle: { fontSize: 17, fontWeight: "700", color: "#2D3748" },
+  modalClose: { fontSize: 18, color: "#718096", paddingHorizontal: 4 },
+  modalLoading: { padding: 40, alignItems: "center", gap: 12 },
+  voiceRow: {
+    flexDirection: "row", alignItems: "center",
+    paddingHorizontal: 20, paddingVertical: 14,
+    borderBottomWidth: 1, borderBottomColor: "#F0F4F8",
+  },
+  voiceRowSelected: { backgroundColor: "#EBF4FF" },
+  voiceRowInfo: { flex: 1 },
+  voiceRowName: { fontSize: 15, fontWeight: "600", color: "#2D3748" },
+  voiceRowNameSelected: { color: "#7C9EBF" },
+  voiceRowSubtitle: { fontSize: 12, color: "#A0AEC0", marginTop: 2 },
+  inlinePreviewBtn: {
+    width: 36, height: 36, borderRadius: 18,
+    backgroundColor: "#F0F4F8", justifyContent: "center", alignItems: "center",
+    borderWidth: 1, borderColor: "#CBD5E0",
+  },
+  inlinePreviewBtnActive: { backgroundColor: "#FFF3CD", borderColor: "#F6AD55" },
+  inlinePreviewBtnText: { fontSize: 14, color: "#4A5568" },
 });

@@ -1,55 +1,71 @@
+/**
+ * HamburgerMenu.tsx
+ *
+ * Features:
+ *  - Slide-in from left with Animated.Value (no circle spinner)
+ *  - ☰ → ✕ icon transition
+ *  - Close via: ✕ button, backdrop tap, swipe left, hardware back
+ *  - Navigation uses router.replace + close-first (fixes multi-tap bug)
+ *  - Account section at top with profile photo / initials
+ *  - Experience Diary entry included
+ */
+
 import React, { useState, useRef, useEffect } from "react";
 import {
-  View,
-  Text,
-  TouchableOpacity,
-  StyleSheet,
-  Modal,
-  Pressable,
-  Animated,
-  Dimensions,
+  View, Text, TouchableOpacity, StyleSheet,
+  Modal, Animated, Dimensions, Image,
+  BackHandler, Platform,
 } from "react-native";
-import { useRouter } from "expo-router";
+import { PanGestureHandler, State } from "react-native-gesture-handler";
+import { useRouter, usePathname } from "expo-router";
 import { signOut } from "firebase/auth";
 import { auth } from "../firebaseConfig";
 
-const DRAWER_WIDTH = 270;
-const SIDE: "left" | "right" = "left"; // Change to "right" if menu icon is on the right
+const DRAWER_WIDTH = 280;
+const SWIPE_THRESHOLD = 80;
 
 export default function HamburgerMenu() {
   const [visible, setVisible] = useState(false);
-  const slideAnim = useRef(new Animated.Value(-DRAWER_WIDTH)).current;
-  const overlayAnim = useRef(new Animated.Value(0)).current;
+  const translateX = useRef(new Animated.Value(-DRAWER_WIDTH)).current;
+  const backdropOpacity = useRef(new Animated.Value(0)).current;
   const router = useRouter();
+  const pathname = usePathname();
 
-  const openMenu = () => {
+  const currentUser = auth.currentUser;
+  const email = currentUser?.email ?? "";
+  const displayName = currentUser?.displayName ?? null;
+  const photoURL = currentUser?.photoURL ?? null;
+  const initials = displayName
+    ? displayName.split(" ").map((n: string) => n[0]).join("").toUpperCase().slice(0, 2)
+    : email.slice(0, 2).toUpperCase();
+
+  const openDrawer = () => {
+    translateX.setValue(-DRAWER_WIDTH);
+    backdropOpacity.setValue(0);
     setVisible(true);
     Animated.parallel([
-      Animated.spring(slideAnim, {
+      Animated.spring(translateX, {
         toValue: 0,
         useNativeDriver: true,
-        damping: 20,
-        stiffness: 180,
-        mass: 0.8,
+        bounciness: 0,
+        speed: 20,
       }),
-      Animated.timing(overlayAnim, {
+      Animated.timing(backdropOpacity, {
         toValue: 1,
-        duration: 250,
+        duration: 220,
         useNativeDriver: true,
       }),
     ]).start();
   };
 
-  const closeMenu = (callback?: () => void) => {
+  const closeDrawer = (callback?: () => void) => {
     Animated.parallel([
-      Animated.spring(slideAnim, {
-        toValue: SIDE === "left" ? -DRAWER_WIDTH : DRAWER_WIDTH,
+      Animated.timing(translateX, {
+        toValue: -DRAWER_WIDTH,
+        duration: 220,
         useNativeDriver: true,
-        damping: 20,
-        stiffness: 180,
-        mass: 0.8,
       }),
-      Animated.timing(overlayAnim, {
+      Animated.timing(backdropOpacity, {
         toValue: 0,
         duration: 200,
         useNativeDriver: true,
@@ -60,183 +76,231 @@ export default function HamburgerMenu() {
     });
   };
 
-  // Set initial position based on side
+  // Hardware back closes drawer
   useEffect(() => {
-    slideAnim.setValue(SIDE === "left" ? -DRAWER_WIDTH : DRAWER_WIDTH);
-  }, []);
+    if (!visible) return;
+    const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+      closeDrawer();
+      return true;
+    });
+    return () => sub.remove();
+  }, [visible]);
 
+  // Navigate: drawer closes fully, then route changes
+  // The 50ms after animation end prevents the Modal from intercepting touches on the new screen
   const navigate = (path: string) => {
-    closeMenu(() => router.replace(path as any));
+    closeDrawer(() => {
+      setTimeout(() => router.replace(path as any), 50);
+    });
   };
 
-  const handleLogout = async () => {
-    closeMenu(async () => {
+  const handleLogout = () => {
+    closeDrawer(async () => {
       await signOut(auth);
       router.replace("/");
     });
   };
 
+  // Swipe gesture
+  const onGestureEvent = Animated.event(
+    [{ nativeEvent: { translationX: translateX } }],
+    { useNativeDriver: true }
+  );
+
+  const onHandlerStateChange = (event: any) => {
+    if (event.nativeEvent.state === State.END) {
+      const { translationX, velocityX } = event.nativeEvent;
+      if (translationX < -SWIPE_THRESHOLD || velocityX < -500) {
+        closeDrawer();
+      } else {
+        Animated.spring(translateX, {
+          toValue: 0,
+          useNativeDriver: true,
+          bounciness: 0,
+          speed: 20,
+        }).start();
+      }
+    }
+  };
+
+  const clampedTranslateX = translateX.interpolate({
+    inputRange: [-DRAWER_WIDTH, 0],
+    outputRange: [-DRAWER_WIDTH, 0],
+    extrapolate: "clamp",
+  });
+
+  const NAV_ITEMS = [
+    { path: "/onboarding", icon: "🏠", label: "Home" },
+    { path: "/persona", icon: "🎭", label: "My Companion" },
+    { path: "/chat", icon: "💬", label: "Chat" },
+    { path: "/history", icon: "📖", label: "History" },
+    { path: "/diary", icon: "📔", label: "Experience Diary" },
+  ];
+
   return (
-    <View>
+    <>
+      {/* Hamburger icon */}
       <TouchableOpacity
-        onPress={openMenu}
+        onPress={openDrawer}
         style={styles.hamburger}
-        hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+        hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+        activeOpacity={0.7}
       >
         <View style={styles.line} />
         <View style={styles.line} />
         <View style={styles.lineShort} />
       </TouchableOpacity>
 
-      <Modal transparent visible={visible} animationType="none">
-        {/* Dim overlay */}
-        <Animated.View
-          style={[styles.overlay, { opacity: overlayAnim }]}
-          pointerEvents="none"
-        />
+      <Modal
+        visible={visible}
+        transparent
+        animationType="none"
+        statusBarTranslucent
+        onRequestClose={() => closeDrawer()}
+      >
+        <View style={styles.modalRoot}>
+          {/* Backdrop */}
+          <Animated.View style={[styles.backdrop, { opacity: backdropOpacity }]}>
+            <TouchableOpacity
+              style={StyleSheet.absoluteFill}
+              onPress={() => closeDrawer()}
+              activeOpacity={1}
+            />
+          </Animated.View>
 
-        {/* Tap-to-close area */}
-        <Pressable
-          style={StyleSheet.absoluteFill}
-          onPress={() => closeMenu()}
-        />
-
-        {/* Sliding drawer */}
-        <Animated.View
-          style={[
-            styles.menu,
-            SIDE === "right" && styles.menuRight,
-            { transform: [{ translateX: slideAnim }] },
-          ]}
-        >
-          <Pressable onPress={(e) => e.stopPropagation()} style={{ flex: 1 }}>
-            <View style={styles.menuHeader}>
-              <Text style={styles.menuTitle}>EmpathAI</Text>
-              <Text style={styles.menuTagline}>Your companion, always</Text>
-            </View>
-
-            <View style={styles.menuItems}>
-              <TouchableOpacity style={styles.menuItem} onPress={() => navigate("/onboarding")}>
-                <Text style={styles.menuIcon}>🏠</Text>
-                <Text style={styles.menuText}>Home</Text>
+          {/* Drawer */}
+          <PanGestureHandler
+            onGestureEvent={onGestureEvent}
+            onHandlerStateChange={onHandlerStateChange}
+            activeOffsetX={[-10, 10]}
+          >
+            <Animated.View
+              style={[styles.drawer, { transform: [{ translateX: clampedTranslateX }] }]}
+            >
+              {/* ✕ Close button */}
+              <TouchableOpacity
+                style={styles.closeBtn}
+                onPress={() => closeDrawer()}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              >
+                <Text style={styles.closeBtnText}>✕</Text>
               </TouchableOpacity>
 
-              <TouchableOpacity style={styles.menuItem} onPress={() => navigate("/persona")}>
-                <Text style={styles.menuIcon}>🎭</Text>
-                <Text style={styles.menuText}>My Companion</Text>
+              {/* Account section */}
+              <TouchableOpacity
+                style={styles.accountSection}
+                onPress={() => navigate("/profile")}
+                activeOpacity={0.8}
+              >
+                {photoURL ? (
+                  <Image source={{ uri: photoURL }} style={styles.accountPhoto} />
+                ) : (
+                  <View style={styles.accountInitials}>
+                    <Text style={styles.accountInitialsText}>{initials}</Text>
+                  </View>
+                )}
+                <View style={styles.accountInfo}>
+                  <Text style={styles.accountName} numberOfLines={1}>
+                    {displayName || "My Account"}
+                  </Text>
+                  <Text style={styles.accountEmail} numberOfLines={1}>{email}</Text>
+                  <Text style={styles.accountEditHint}>Tap to edit profile →</Text>
+                </View>
               </TouchableOpacity>
 
-              <TouchableOpacity style={styles.menuItem} onPress={() => navigate("/chat")}>
-                <Text style={styles.menuIcon}>💬</Text>
-                <Text style={styles.menuText}>Chat</Text>
+              <View style={styles.divider} />
+
+              {/* Nav items */}
+              <View style={styles.navItems}>
+                {NAV_ITEMS.map((item) => {
+                  const isActive = pathname === item.path;
+                  return (
+                    <TouchableOpacity
+                      key={item.path}
+                      style={[styles.navItem, isActive && styles.navItemActive]}
+                      onPress={() => navigate(item.path)}
+                      activeOpacity={0.7}
+                    >
+                      {isActive && <View style={styles.activeIndicator} />}
+                      <Text style={styles.navIcon}>{item.icon}</Text>
+                      <Text style={[styles.navLabel, isActive && styles.navLabelActive]}>
+                        {item.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
+              <View style={styles.divider} />
+
+              {/* Logout */}
+              <TouchableOpacity style={styles.navItem} onPress={handleLogout} activeOpacity={0.7}>
+                <Text style={styles.navIcon}>🚪</Text>
+                <Text style={[styles.navLabel, styles.logoutLabel]}>Logout</Text>
               </TouchableOpacity>
-
-              <TouchableOpacity style={styles.menuItem} onPress={() => navigate("/history")}>
-                <Text style={styles.menuIcon}>📖</Text>
-                <Text style={styles.menuText}>History</Text>
-              </TouchableOpacity>
-
-              <TouchableOpacity style={styles.menuItem} onPress={() => navigate("/diary")}>
-                <Text style={styles.menuIcon}>📔</Text>
-                <Text style={styles.menuText}>Experience Diary</Text>
-              </TouchableOpacity>
-            </View>
-
-            <View style={styles.divider} />
-
-            <TouchableOpacity style={styles.menuItem} onPress={handleLogout}>
-              <Text style={styles.menuIcon}>🚪</Text>
-              <Text style={[styles.menuText, styles.logoutText]}>Logout</Text>
-            </TouchableOpacity>
-          </Pressable>
-        </Animated.View>
+            </Animated.View>
+          </PanGestureHandler>
+        </View>
       </Modal>
-    </View>
+    </>
   );
 }
 
 const styles = StyleSheet.create({
-  hamburger: {
-    padding: 4,
-    gap: 5,
-    justifyContent: "center",
-  },
-  line: {
-    width: 24,
-    height: 2.5,
-    backgroundColor: "#2D3748",
-    borderRadius: 2,
-  },
-  lineShort: {
-    width: 16,
-    height: 2.5,
-    backgroundColor: "#2D3748",
-    borderRadius: 2,
-  },
-  overlay: {
-    ...StyleSheet.absoluteFillObject,
-    backgroundColor: "rgba(0,0,0,0.45)",
-  },
-  menu: {
-    position: "absolute",
-    left: 0,
-    top: 0,
-    bottom: 0,
-    backgroundColor: "#fff",
+  hamburger: { padding: 4, gap: 5, justifyContent: "center" },
+  line: { width: 24, height: 2.5, backgroundColor: "#2D3748", borderRadius: 2 },
+  lineShort: { width: 16, height: 2.5, backgroundColor: "#2D3748", borderRadius: 2 },
+  modalRoot: { flex: 1, flexDirection: "row" },
+  backdrop: { ...StyleSheet.absoluteFillObject, backgroundColor: "rgba(0,0,0,0.45)" },
+  drawer: {
     width: DRAWER_WIDTH,
-    paddingTop: 56,
+    height: "100%",
+    backgroundColor: "#fff",
+    paddingTop: Platform.OS === "android" ? 48 : 56,
     paddingBottom: 32,
-    paddingHorizontal: 24,
+    paddingHorizontal: 20,
     shadowColor: "#000",
-    shadowOpacity: 0.15,
-    shadowRadius: 12,
-    elevation: 10,
+    shadowOpacity: 0.18,
+    shadowRadius: 16,
+    elevation: 12,
   },
-  menuRight: {
-    left: undefined,
-    right: 0,
+  closeBtn: {
+    position: "absolute",
+    top: Platform.OS === "android" ? 14 : 18,
+    right: 16,
+    width: 32, height: 32,
+    justifyContent: "center", alignItems: "center",
   },
-  menuHeader: {
-    marginBottom: 32,
+  closeBtnText: { fontSize: 18, color: "#718096", fontWeight: "600" },
+  accountSection: {
+    flexDirection: "row", alignItems: "center",
+    gap: 14, marginBottom: 20, marginTop: 8,
   },
-  menuTitle: {
-    fontSize: 24,
-    fontWeight: "800",
-    color: "#7C9EBF",
-    letterSpacing: -0.5,
+  accountPhoto: { width: 52, height: 52, borderRadius: 26, backgroundColor: "#E2E8F0" },
+  accountInitials: {
+    width: 52, height: 52, borderRadius: 26,
+    backgroundColor: "#7C9EBF",
+    justifyContent: "center", alignItems: "center",
   },
-  menuTagline: {
-    fontSize: 12,
-    color: "#A0AEC0",
-    marginTop: 2,
+  accountInitialsText: { fontSize: 18, fontWeight: "700", color: "#fff" },
+  accountInfo: { flex: 1 },
+  accountName: { fontSize: 15, fontWeight: "700", color: "#2D3748" },
+  accountEmail: { fontSize: 12, color: "#718096", marginTop: 2 },
+  accountEditHint: { fontSize: 11, color: "#7C9EBF", marginTop: 3 },
+  divider: { height: 1, backgroundColor: "#E2E8F0", marginVertical: 12 },
+  navItems: { flex: 1 },
+  navItem: {
+    flexDirection: "row", alignItems: "center",
+    paddingVertical: 12, paddingHorizontal: 8,
+    borderRadius: 10, gap: 14, position: "relative",
   },
-  menuItems: {
-    flex: 1,
+  navItemActive: { backgroundColor: "#EBF4FF" },
+  navIcon: { fontSize: 20, width: 26, textAlign: "center" },
+  navLabel: { fontSize: 15, color: "#2D3748", fontWeight: "500" },
+  navLabelActive: { color: "#7C9EBF", fontWeight: "700" },
+  activeIndicator: {
+    position: "absolute", left: 0, top: 8, bottom: 8,
+    width: 3, backgroundColor: "#7C9EBF", borderRadius: 2,
   },
-  menuItem: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingVertical: 13,
-    gap: 14,
-    borderRadius: 10,
-    paddingHorizontal: 4,
-  },
-  menuIcon: {
-    fontSize: 20,
-    width: 28,
-    textAlign: "center",
-  },
-  menuText: {
-    fontSize: 16,
-    color: "#2D3748",
-    fontWeight: "500",
-  },
-  logoutText: {
-    color: "#E57373",
-  },
-  divider: {
-    height: 1,
-    backgroundColor: "#E2E8F0",
-    marginVertical: 12,
-  },
+  logoutLabel: { color: "#E57373" },
 });
