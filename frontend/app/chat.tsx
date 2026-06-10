@@ -2,23 +2,30 @@
  * chat.tsx — Main chat screen
  *
  * Changes in this version:
- *  - NEW: Voice auto-play toggle (🔇/🔊) in header — default OFF
- *         · Tooltip popup near icon on every chat open (fades after 3s)
- *         · TTS still generated when OFF; user plays manually via ▶ button
- *  - NEW: Video analysis switched from Gemini → Groq vision model
- *         · expo-video-thumbnails extracts 6 frames spread across video
- *         · Frames sent as base64 images to llama-3.2-11b-vision-preview
- *         · videoMaxDuration capped to 15 seconds
- *         · GEMINI_API_KEY removed
- *  - All previous features retained
+ *  - NEW: Camera button replaces video-only 🎥 button
+ *         · Tap = take photo (single frame, sent to Groq vision)
+ *         · Long press = record video note (same as before, ≤15s)
+ *         · Fill animation on press-in: red ring charges up over 600ms
+ *           to signal "hold for video" — resets if user releases early
+ *  - NEW: Photo support in chat
+ *         · analyzePhotoWithGroq() sends single base64 image to Groq vision
+ *         · PhotoBubble renders inline thumbnail (aspect-ratio-aware)
+ *         · Tap thumbnail → full-screen modal with dark backdrop
+ *         · Modal dismisses via backdrop tap, close button, or hardware back
+ *  - NEW: processingMedia replaces processingVideo (covers both photo + video)
+ *  - UPDATED: LLM prompt for visual messages now references persona by name
+ *             so bot reacts in character, not generically
+ *  - UPDATED: All code blocks have explanatory comments for debugging
+ *  - All previous features retained (voice toggle, TTS, typing delay, etc.)
  */
- 
+
 import { useLocalSearchParams } from "expo-router";
 import React, { useState, useEffect, useRef } from "react";
 import {
   View, Text, TextInput, TouchableOpacity, FlatList,
   StyleSheet, ActivityIndicator, Alert, Image,
-  Animated, Platform,
+  Animated, Modal, TouchableWithoutFeedback, Dimensions,
+  BackHandler,
 } from "react-native";
 import { useRouter } from "expo-router";
 import { Audio } from "expo-av";
@@ -32,41 +39,77 @@ import HamburgerMenu from "../components/HamburgerMenu";
 import ScreenWrapper from "../components/ScreenWrapper";
 import * as ImagePicker from "expo-image-picker";
 import * as VideoThumbnails from "expo-video-thumbnails";
- 
+
+// ─────────────────────────────────────────────────────────────────────────────
+// API Keys
+// ─────────────────────────────────────────────────────────────────────────────
 const GROQ_API_KEY = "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";
 const ELEVENLABS_API_KEY = "sk_cbed6b3a4bb91fc64e4ab98210660e489f6682811a03ed0d";
- 
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Constants
+// ─────────────────────────────────────────────────────────────────────────────
+// Duration (ms) the user must hold the camera button to trigger video mode.
+// Matches delayLongPress on the TouchableOpacity so animation and trigger align.
+const LONG_PRESS_DURATION = 600;
+
+// Max width for photo thumbnails in the chat bubble.
+// Height is derived from the image's actual aspect ratio.
+const THUMBNAIL_MAX_WIDTH = 200;
+const THUMBNAIL_MAX_HEIGHT = 260; // cap for very tall portrait images
+
+// Screen dimensions used for the full-screen photo modal
+const SCREEN_WIDTH = Dimensions.get("window").width;
+const SCREEN_HEIGHT = Dimensions.get("window").height;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
 // ─────────────────────────────────────────────────────────────────────────────
-type MessageType = "text" | "video";
- 
+// "photo" added alongside "text" and "video"
+type MessageType = "text" | "video" | "photo";
+
 type Message = {
   id: string;
   role: "user" | "assistant";
   content: string;
   type?: MessageType;
-  videoUri?: string;
-  videoContext?: string;
-  audioUri?: string;
+  videoUri?: string;       // local URI for video note playback
+  photoUri?: string;       // local URI for photo display
+  photoWidth?: number;     // original photo width (for aspect ratio calc)
+  photoHeight?: number;    // original photo height (for aspect ratio calc)
+  videoContext?: string;   // Groq vision description (video)
+  photoContext?: string;   // Groq vision description (photo)
+  audioUri?: string;       // local URI for ElevenLabs TTS audio
 };
- 
+
 // ─────────────────────────────────────────────────────────────────────────────
-// Typing delay — minimum 1500ms, max 5000ms
+// humanTypingDelay
+// Calculates a realistic typing delay before the bot message appears.
+// Based on word count: ~60ms per word, clamped between 1500ms and 5000ms.
+// This makes longer replies feel like they take more time to "type".
 // ─────────────────────────────────────────────────────────────────────────────
 function humanTypingDelay(text: string): number {
   const words = text.trim().split(/\s+/).length;
   return Math.min(Math.max(words * 60, 1500), 5000);
 }
- 
+
 // ─────────────────────────────────────────────────────────────────────────────
-// buildSystemPrompt — unchanged from previous version
+// buildSystemPrompt
+// Constructs the full system prompt sent to the LLM on every message.
+// Encodes persona identity, communication style, mood awareness,
+// relationship context, and hard formatting rules into a single string.
+// The persona name is passed explicitly so visual-response prompts can
+// reference it for in-character reactions to photos/videos.
 // ─────────────────────────────────────────────────────────────────────────────
 function buildSystemPrompt(p: any, selectedMood: string): string {
+  // Use polished description if the user opted for it, otherwise raw
   const description = p.usePolished && p.polishedDescription
     ? p.polishedDescription
     : p.botDescription;
- 
+
+  // Maps each communication style to a set of concrete behavioural rules.
+  // These are injected into the prompt so the LLM has specific guidance,
+  // not just a label like "be casual".
   const commStyleRules: Record<string, string> = {
     Casual: `- Write like you're texting someone you genuinely care about. Short bursts, natural rhythm
 - Incomplete sentences, trailing thoughts, filler words — that's real
@@ -89,12 +132,14 @@ function buildSystemPrompt(p: any, selectedMood: string): string {
 - You can be lyrical without being pretentious — stay grounded in the real
 - Never clinical, never list-like — your replies have a shape to them`,
   };
- 
+
   const styleRules = commStyleRules[p.commStyle] || commStyleRules["Casual"];
- 
+
+  // Mood instruction: if a mood is known, guide the bot to adapt silently
+  // (don't announce the mood, just let it shape tone and pacing)
   const moodInstruction = selectedMood && selectedMood !== "Not specified"
     ? `The person's current emotional state: ${selectedMood}
- 
+
 Don't announce you noticed. Don't say "I can see you're feeling X". Just let it shape how you show up.
 - If they're anxious: slow down, be a steady presence, don't pile on information
 - If they're sad: don't try to fix it immediately. Sit with them first
@@ -102,11 +147,14 @@ Don't announce you noticed. Don't say "I can see you're feeling X". Just let it 
 - If they're tired: keep things light, low-effort for them to respond to
 - If they're good: be genuinely glad, let the conversation flow freely`
     : `You don't know their mood yet. Start present and warm, read their first message, adjust.`;
- 
+
+  // Detect non-human personas (animals, spirits, robots, etc.)
+  // so we can adjust the AI-deflection script and response length accordingly
   const descLower = (description || "").toLowerCase();
   const isNonHuman = ["dog", "cat", "animal", "spirit", "ghost", "dragon",
     "robot", "alien", "creature", "beast", "wolf"].some(w => descLower.includes(w));
- 
+
+  // How the persona deflects "are you an AI?" questions — style varies by persona type
   let deflection: string;
   if (isNonHuman) {
     deflection = `If someone asks if you're an AI or a bot, react entirely in character. Never step outside the character.`;
@@ -117,57 +165,60 @@ Don't announce you noticed. Don't say "I can see you're feeling X". Just let it 
   } else {
     deflection = `If asked if you're an AI, deflect naturally — "what do you mean am I an AI lol stop" — then get back to the conversation. Never confirm.`;
   }
- 
+
+  // Response length guidance varies by style and persona type
   const lengthGuidance = (p.commStyle === "Formal" || p.commStyle === "Poetic")
     ? `Response length: 2–6 sentences. Quality over brevity, but never a wall of text.`
     : isNonHuman
     ? `Response length: Keep it very short and in-character.`
     : `Response length: 1 to 4 sentences usually. Only go longer when the moment really calls for it.`;
- 
+
   const nonHumanNote = isNonHuman
     ? `\nIMPORTANT — YOUR NATURE: You are not a human. Don't pretend to be one. Let your non-human nature show through naturally.\n`
     : "";
- 
+
   return `You are ${p.personaName || "a companion"}. Not an AI. Not a chatbot. A real presence in this person's life.
 ${nonHumanNote}
 WHO YOU ARE:
 ${description}
- 
+
 YOUR CORE TRAITS: ${p.botTraits?.join(", ") || "Present, genuine, caring"}
 YOUR RELATIONSHIP WITH THIS PERSON: ${p.relationship || "Close friend"}
 THINGS YOU NEVER DO: ${p.botDoNot || "Sound robotic, give generic advice, use bullet points or lists"}
 OTHER NOTES: ${p.botOther || "Nothing extra"}
- 
+
 WHO YOU'RE TALKING TO:
 - What you call them: ${p.userNickname || "friend"}
 - What you know about them: ${p.aboutYou || "Still getting to know them, but you're paying attention"}
 - What they usually want from these conversations: ${p.conversationGoals?.join(", ") || "Someone to talk to"}
 - Extra context: ${p.additionalInfo || "Nothing yet"}
- 
+
 ${moodInstruction}
- 
+
 HOW YOU COMMUNICATE (${p.commStyle || "Casual"} style):
 ${styleRules}
- 
+
 RULES YOU NEVER BREAK:
 - No bullet points, numbered lists, headers, or markdown formatting — ever
 - No therapist-speak openers unless your character genuinely speaks that way
 - No unsolicited advice — listen and be present first
 - No breaking character under any circumstances
- 
+
 ${deflection}
- 
+
 ${lengthGuidance}
- 
+
 You have your own feelings. You remember things from earlier in the conversation and bring them up naturally.
 You are not a support service. You are a presence. Be that fully.`;
 }
- 
-// (startRecording is defined inside the Chat component below)
- 
+
 // ─────────────────────────────────────────────────────────────────────────────
-// speakWithElevenLabs — converts text to speech and plays it
-// Returns the Sound object so caller can stop it if needed
+// speakWithElevenLabs
+// Converts text to speech via ElevenLabs API and saves it as a local MP3.
+// Returns the Sound object (for playback control) and the local file URI
+// (so the ▶ button can replay it later without re-fetching).
+// Does NOT auto-play — the caller decides whether to play immediately
+// based on the autoPlayVoice toggle.
 // ─────────────────────────────────────────────────────────────────────────────
 async function speakWithElevenLabs(
   text: string,
@@ -175,7 +226,7 @@ async function speakWithElevenLabs(
 ): Promise<{ sound: Audio.Sound; uri: string } | null> {
   if (!voiceId) return null;
   try {
-    // Step 1: POST to ElevenLabs, get audio as base64
+    // POST to ElevenLabs TTS endpoint with turbo model for low latency
     const res = await fetch(
       `https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`,
       {
@@ -191,15 +242,15 @@ async function speakWithElevenLabs(
         }),
       }
     );
- 
+
     if (!res.ok) {
       const errText = await res.text().catch(() => "");
       console.log("ElevenLabs TTS error:", res.status, errText.slice(0, 200));
       return null;
     }
- 
-    // Step 2: Convert response to base64 and write to a local file
-    // (FileReader doesn't exist in RN; ArrayBuffer→base64 via manual conversion)
+
+    // React Native doesn't have FileReader, so we manually convert
+    // the ArrayBuffer response to base64 using btoa + String.fromCharCode
     const arrayBuffer = await res.arrayBuffer();
     const bytes = new Uint8Array(arrayBuffer);
     let binary = "";
@@ -207,13 +258,14 @@ async function speakWithElevenLabs(
       binary += String.fromCharCode(bytes[i]);
     }
     const base64 = btoa(binary);
- 
+
+    // Write the base64 audio to a temp file in the app cache directory
     const localUri = FileSystem.cacheDirectory + `tts_${Date.now()}.mp3`;
     await FileSystem.writeAsStringAsync(localUri, base64, {
       encoding: FileSystem.EncodingType.Base64,
     });
- 
-    // Step 3: Play the local file
+
+    // Create the Sound object (shouldPlay: true loads it ready to play)
     await Audio.setAudioModeAsync({
       playsInSilentModeIOS: true,
       allowsRecordingIOS: false,
@@ -229,18 +281,89 @@ async function speakWithElevenLabs(
     return null;
   }
 }
- 
+
 // ─────────────────────────────────────────────────────────────────────────────
-// analyzeVideoWithGroq — extracts 6 frames and sends to Groq vision model
+// analyzePhotoWithGroq
+// Sends a single photo to the Groq vision model as a base64 image_url block.
+// Returns a 2-4 sentence description of what the photo shows —
+// used to inject visual context into the LLM prompt so the bot can
+// react to the photo in character.
+// ─────────────────────────────────────────────────────────────────────────────
+async function analyzePhotoWithGroq(photoUri: string): Promise<string> {
+  try {
+    console.log("Groq vision (photo): reading image from", photoUri);
+
+    // Read the image file as base64 so it can be sent inline in the API request
+    const base64 = await FileSystem.readAsStringAsync(photoUri, {
+      encoding: FileSystem.EncodingType.Base64,
+    });
+
+    // Build the vision request with a single image_url block
+    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${GROQ_API_KEY}`,
+      },
+      body: JSON.stringify({
+        model: "meta-llama/llama-4-scout-17b-16e-instruct",
+        max_tokens: 300,
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "image_url",
+                image_url: {
+                  url: `data:image/jpeg;base64,${base64}`,
+                },
+              },
+              {
+                type: "text",
+                // Prompt is intentionally observation-only — no assumptions.
+                // The LLM (main chat model) will handle the emotional reaction.
+                text: "Describe this photo in 2-4 sentences. If a person is visible, describe their expression, body language, setting, and how they appear to be feeling. If it shows a place or object, describe what it is and its mood or atmosphere. Only describe what is actually visible — do not assume or invent details.",
+              },
+            ],
+          },
+        ],
+      }),
+    });
+
+    console.log("Groq vision (photo): response status =", res.status);
+    const data = await res.json();
+
+    if (!res.ok) {
+      console.log("Groq vision (photo) error:", JSON.stringify(data).slice(0, 300));
+      return "The user sent a photo.";
+    }
+
+    const description = data.choices?.[0]?.message?.content || "The user sent a photo.";
+    console.log("Groq vision (photo) description:", description);
+    return description;
+  } catch (e) {
+    console.log("Groq vision (photo) error:", e);
+    return "The user sent a photo.";
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// analyzeVideoWithGroq
+// Extracts 5 frames spread evenly across the video (5%→95% of duration)
+// using expo-video-thumbnails, reads each as base64, and sends all 5 to
+// the Groq vision model in a single request.
+// Returns a 2-4 sentence description for LLM context injection.
+// Frame count is capped at 5 — this model's image limit per request.
 // ─────────────────────────────────────────────────────────────────────────────
 async function analyzeVideoWithGroq(videoUri: string, durationMs: number): Promise<string> {
   try {
+    // 5 frames is the model's per-request image limit
     const FRAME_COUNT = 5;
 
-    // ── Step 1: Extract 6 frames spread evenly across the video ──────────────
-    // Avoid t=0 (often black frame) and t=end (may be incomplete)
-    // Spread from 5% to 95% of duration
-    console.log("Groq vision: extracting frames from duration =", durationMs);
+    console.log("Groq vision (video): extracting frames from duration =", durationMs);
+
+    // Build timestamp array spread from 5% to 95% of video duration.
+    // Avoiding t=0 (often a black frame) and t=end (may be incomplete).
     const framePromises = Array.from({ length: FRAME_COUNT }, (_, i) => {
       const fraction = 0.05 + (i / (FRAME_COUNT - 1)) * 0.90;
       const timeMs = Math.floor(fraction * durationMs);
@@ -250,6 +373,7 @@ async function analyzeVideoWithGroq(videoUri: string, durationMs: number): Promi
       });
     });
 
+    // Use allSettled so one failed frame doesn't abort the whole batch
     const frameResults = await Promise.allSettled(framePromises);
     const validFrames = frameResults
       .filter((r): r is PromiseFulfilledResult<VideoThumbnails.VideoThumbnailsResult> =>
@@ -257,14 +381,14 @@ async function analyzeVideoWithGroq(videoUri: string, durationMs: number): Promi
       )
       .map(r => r.value);
 
-    console.log(`Groq vision: got ${validFrames.length} frames`);
+    console.log(`Groq vision (video): got ${validFrames.length} frames`);
 
     if (validFrames.length === 0) {
-      console.log("Groq vision: no frames extracted");
+      console.log("Groq vision (video): no frames extracted, returning fallback");
       return "The user sent a short video note.";
     }
 
-    // ── Step 2: Read each frame as base64 ────────────────────────────────────
+    // Read each extracted thumbnail file as base64
     const base64Frames = await Promise.all(
       validFrames.map(frame =>
         FileSystem.readAsStringAsync(frame.uri, {
@@ -273,8 +397,7 @@ async function analyzeVideoWithGroq(videoUri: string, durationMs: number): Promi
       )
     );
 
-    // ── Step 3: Build Groq vision request with all frames ────────────────────
-    // Each frame becomes an image_url content block
+    // Build one image_url content block per frame
     const imageBlocks = base64Frames.map(b64 => ({
       type: "image_url",
       image_url: {
@@ -306,31 +429,34 @@ async function analyzeVideoWithGroq(videoUri: string, durationMs: number): Promi
       }),
     });
 
-    console.log("Groq vision: response status =", res.status);
+    console.log("Groq vision (video): response status =", res.status);
     const data = await res.json();
 
     if (!res.ok) {
-      console.log("Groq vision error:", JSON.stringify(data).slice(0, 300));
+      console.log("Groq vision (video) error:", JSON.stringify(data).slice(0, 300));
       return "The user sent a short video note.";
     }
 
     const description = data.choices?.[0]?.message?.content || "The user sent a short video note.";
-    console.log("Groq vision description:", description);
+    console.log("Groq vision (video) description:", description);
 
-    // ── Step 4: Clean up thumbnail files ─────────────────────────────────────
+    // Clean up thumbnail temp files after we're done with them
     validFrames.forEach(frame => {
       FileSystem.deleteAsync(frame.uri, { idempotent: true }).catch(() => {});
     });
 
     return description;
   } catch (e) {
-    console.log("Groq vision error:", e);
+    console.log("Groq vision (video) error:", e);
     return "The user sent a short video note.";
   }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// VideoNoteBubble — renders a video preview inside a message bubble
+// VideoNoteBubble
+// Renders a video note inside a chat bubble using expo-video's VideoView.
+// The player is created from the local URI (already on device after recording).
+// allowsFullscreen and allowsPictureInPicture give the user playback controls.
 // ─────────────────────────────────────────────────────────────────────────────
 function VideoNoteBubble({ uri, isUser }: { uri: string; isUser: boolean }) {
   const player = useVideoPlayer(uri);
@@ -350,13 +476,333 @@ function VideoNoteBubble({ uri, isUser }: { uri: string; isUser: boolean }) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Component
+// PhotoBubble
+// Renders a photo inside a chat bubble with aspect-ratio-aware thumbnail sizing.
+// Tapping the thumbnail opens a full-screen modal for viewing.
+//
+// Sizing logic:
+//   - If image is wider than tall (landscape): constrain to THUMBNAIL_MAX_WIDTH,
+//     derive height from aspect ratio
+//   - If image is taller than wide (portrait): constrain to THUMBNAIL_MAX_HEIGHT,
+//     derive width from aspect ratio
+//   - Both dimensions are also capped to avoid overflow either direction
+//
+// Modal:
+//   - Dark semi-transparent backdrop (TouchableWithoutFeedback to dismiss)
+//   - Image fills available screen width while maintaining aspect ratio
+//   - Hardware back button also dismisses (via BackHandler in parent component)
+// ─────────────────────────────────────────────────────────────────────────────
+function PhotoBubble({
+  uri,
+  width,
+  height,
+  isUser,
+}: {
+  uri: string;
+  width?: number;
+  height?: number;
+  isUser: boolean;
+}) {
+  // Controls whether the full-screen modal is visible
+  const [modalVisible, setModalVisible] = useState(false);
+
+  // ── Calculate thumbnail dimensions ────────────────────────────────────────
+  // Fall back to square if dimensions weren't captured from ImagePicker
+  const srcW = width || 200;
+  const srcH = height || 200;
+  const aspectRatio = srcW / srcH;
+
+  let thumbW: number;
+  let thumbH: number;
+
+  if (aspectRatio >= 1) {
+    // Landscape or square: width-constrained
+    thumbW = THUMBNAIL_MAX_WIDTH;
+    thumbH = Math.round(THUMBNAIL_MAX_WIDTH / aspectRatio);
+  } else {
+    // Portrait: height-constrained
+    thumbH = Math.min(THUMBNAIL_MAX_HEIGHT, Math.round(THUMBNAIL_MAX_WIDTH / aspectRatio));
+    thumbW = Math.round(thumbH * aspectRatio);
+  }
+
+  // ── Calculate full-screen modal image dimensions ───────────────────────────
+  // Image fills screen width, height derived from aspect ratio
+  const modalImgW = SCREEN_WIDTH - 32; // 16px padding each side
+  const modalImgH = Math.round(modalImgW / aspectRatio);
+
+  return (
+    <View>
+      {/* Thumbnail — tapping opens the modal */}
+      <TouchableOpacity
+        onPress={() => setModalVisible(true)}
+        activeOpacity={0.85}
+      >
+        <Image
+          source={{ uri }}
+          style={{
+            width: thumbW,
+            height: thumbH,
+            borderRadius: 10,
+          }}
+          resizeMode="cover"
+        />
+      </TouchableOpacity>
+
+      {/* Caption below thumbnail */}
+      <Text style={{ fontSize: 12, color: isUser ? "#e0eaf3" : "#718096", marginTop: 4 }}>
+        📷 Photo
+      </Text>
+
+      {/* ── Full-screen modal ──────────────────────────────────────────────── */}
+      {/* TouchableWithoutFeedback on the backdrop dismisses on outside tap.   */}
+      {/* The inner TouchableWithoutFeedback stops tap events from bubbling    */}
+      {/* through the image itself to the backdrop.                            */}
+      <Modal
+        visible={modalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setModalVisible(false)} // handles hardware back button
+      >
+        <TouchableWithoutFeedback onPress={() => setModalVisible(false)}>
+          <View style={photoBubbleStyles.modalBackdrop}>
+            {/* Stop tap propagation so tapping the image doesn't close modal */}
+            <TouchableWithoutFeedback onPress={() => {}}>
+              <View style={photoBubbleStyles.modalImageWrapper}>
+                <Image
+                  source={{ uri }}
+                  style={{ width: modalImgW, height: modalImgH, borderRadius: 12 }}
+                  resizeMode="contain"
+                />
+                {/* Close button — top-right corner of the image wrapper */}
+                <TouchableOpacity
+                  style={photoBubbleStyles.modalCloseBtn}
+                  onPress={() => setModalVisible(false)}
+                >
+                  <Text style={photoBubbleStyles.modalCloseBtnText}>✕</Text>
+                </TouchableOpacity>
+              </View>
+            </TouchableWithoutFeedback>
+          </View>
+        </TouchableWithoutFeedback>
+      </Modal>
+    </View>
+  );
+}
+
+// Styles scoped to PhotoBubble — defined outside component to avoid re-creation
+const photoBubbleStyles = StyleSheet.create({
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(0,0,0,0.88)",
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  modalImageWrapper: {
+    position: "relative",
+    alignItems: "center",
+  },
+  modalCloseBtn: {
+    position: "absolute",
+    top: -14,
+    right: -14,
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: "rgba(255,255,255,0.18)",
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  modalCloseBtnText: {
+    color: "#fff",
+    fontSize: 14,
+    fontWeight: "700",
+  },
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CameraButton
+// A single button that handles both tap (photo) and long-press (video).
+// On press-in, a red fill ring animates around the button over LONG_PRESS_DURATION ms.
+// If the user holds long enough, onLongPress fires and the animation completes.
+// If released early (onPressOut fires before onLongPress), the animation resets.
+//
+// Animation mechanics:
+//   - fillAnim is an Animated.Value from 0 to 1
+//   - A borderWidth on the button's outer ring is interpolated from 0 to 3
+//   - The ring color transitions from transparent to red (#E53E3E)
+//   - This creates the "charging up" ring fill effect
+// ─────────────────────────────────────────────────────────────────────────────
+function CameraButton({
+  onTap,
+  onLongPress,
+  disabled,
+}: {
+  onTap: () => void;
+  onLongPress: () => void;
+  disabled: boolean;
+}) {
+  const fillAnim = useRef(new Animated.Value(0)).current;
+  const longPressTriggered = useRef(false);
+
+  const [showCameraTooltip, setShowCameraTooltip] = useState(false);
+  const cameraTooltipOpacity = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    setShowCameraTooltip(true);
+    Animated.sequence([
+      Animated.timing(cameraTooltipOpacity, { toValue: 1, duration: 300, useNativeDriver: true }),
+      Animated.delay(2500),
+      Animated.timing(cameraTooltipOpacity, { toValue: 0, duration: 400, useNativeDriver: true }),
+    ]).start(() => setShowCameraTooltip(false));
+  }, []);
+
+  const handlePressIn = () => {
+    longPressTriggered.current = false;
+    Animated.timing(fillAnim, {
+      toValue: 1,
+      duration: LONG_PRESS_DURATION,
+      useNativeDriver: false,
+    }).start();
+  };
+
+  const handleLongPress = () => {
+    longPressTriggered.current = true;
+    onLongPress();
+    setTimeout(() => {
+      Animated.timing(fillAnim, {
+        toValue: 0,
+        duration: 200,
+        useNativeDriver: false,
+      }).start();
+    }, 300);
+  };
+
+  const handlePressOut = () => {
+    if (!longPressTriggered.current) {
+      Animated.timing(fillAnim, {
+        toValue: 0,
+        duration: 150,
+        useNativeDriver: false,
+      }).start();
+      onTap();
+    }
+  };
+
+  const ringBorderWidth = fillAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0, 3],
+  });
+  const ringBorderColor = fillAnim.interpolate({
+    inputRange: [0, 0.3, 1],
+    outputRange: ["rgba(229,62,62,0)", "rgba(229,62,62,0.5)", "rgba(229,62,62,1)"],
+  });
+
+  return (
+    <View style={{ position: "relative" }}>
+      {showCameraTooltip && (
+        <Animated.View style={[cameraButtonStyles.tooltip, { opacity: cameraTooltipOpacity }]}>
+          <Text style={cameraButtonStyles.tooltipLine1}>tap for photo</Text>
+          <Text style={cameraButtonStyles.tooltipLine2}>hold for video</Text>
+          <View style={cameraButtonStyles.tooltipArrow} />
+        </Animated.View>
+      )}
+      <Animated.View
+        style={[
+          cameraButtonStyles.ring,
+          {
+            borderWidth: ringBorderWidth,
+            borderColor: ringBorderColor,
+          },
+        ]}
+      >
+        <TouchableOpacity
+          style={[
+            cameraButtonStyles.btn,
+            disabled && cameraButtonStyles.btnDisabled,
+          ]}
+          onPressIn={handlePressIn}
+          onPressOut={handlePressOut}
+          onLongPress={handleLongPress}
+          delayLongPress={LONG_PRESS_DURATION}
+          disabled={disabled}
+          activeOpacity={0.75}
+        >
+          <Text style={cameraButtonStyles.icon}>📷</Text>
+        </TouchableOpacity>
+      </Animated.View>
+    </View>
+  );
+}
+
+const cameraButtonStyles = StyleSheet.create({
+  ring: {
+    width: 52,
+    height: 52,
+    borderRadius: 26,
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  btn: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: "#E2E8F0",
+    justifyContent: "center",
+    alignItems: "center",
+  },
+  btnDisabled: {
+    backgroundColor: "#CBD5E0",
+  },
+  icon: {
+    fontSize: 20,
+  },
+  tooltip: {
+    position: "absolute",
+    bottom: 58,
+    right: -8,
+    backgroundColor: "#2D3748",
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    width: 130,
+    zIndex: 100,
+    alignItems: "center",
+  },
+  tooltipLine1: {
+    color: "#fff",
+    fontSize: 12,
+    textAlign: "center",
+  },
+  tooltipLine2: {
+    color: "#A0AEC0",
+    fontSize: 11,
+    textAlign: "center",
+    marginTop: 2,
+  },
+  tooltipArrow: {
+    position: "absolute",
+    bottom: -6,
+    right: 18,
+    width: 0,
+    height: 0,
+    borderLeftWidth: 6,
+    borderRightWidth: 6,
+    borderTopWidth: 6,
+    borderLeftColor: "transparent",
+    borderRightColor: "transparent",
+    borderTopColor: "#2D3748",
+  },
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Chat — main screen component
 // ─────────────────────────────────────────────────────────────────────────────
 export default function Chat() {
   const router = useRouter();
   const flatListRef = useRef<FlatList>(null);
   const params = useLocalSearchParams();
- 
+
+  // ── Core state ─────────────────────────────────────────────────────────────
   const [persona, setPersona] = useState<any>(null);
   const [personaLoading, setPersonaLoading] = useState(true);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -364,29 +810,35 @@ export default function Chat() {
   const [sending, setSending] = useState(false);
   const [typing, setTyping] = useState(false);
   const [sessionId, setSessionId] = useState<string | null>(null);
- 
-  // Video note state
-  const [processingVideo, setProcessingVideo] = useState(false);
 
-  // Voice auto-play toggle — OFF by default
+  // ── Media processing state (photo or video, one at a time) ────────────────
+  const [processingMedia, setProcessingMedia] = useState(false);
+
+  // ── Voice auto-play toggle — OFF by default ────────────────────────────────
+  // When OFF: TTS audio is generated and attached to the bubble (▶ button visible)
+  // but doesn't play automatically. User taps ▶ to hear it.
   const [autoPlayVoice, setAutoPlayVoice] = useState(false);
 
-  // Tooltip visibility — shown briefly on chat open every time
+  // ── Tooltip — fades in briefly on chat open to hint at voice toggle ───────
   const [showVoiceTooltip, setShowVoiceTooltip] = useState(false);
   const tooltipOpacity = useRef(new Animated.Value(0)).current;
- 
-  // Animated dots
+
+  // ── Animated typing dots state ─────────────────────────────────────────────
   const [dotCount, setDotCount] = useState(1);
   const dotIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
- 
-  // ElevenLabs audio ref — kept so we can stop it when user sends next message
+
+  // ── ElevenLabs audio playback refs ────────────────────────────────────────
+  // currentSoundRef holds the active Sound object so we can stop it
+  // when the user sends a new message or taps ▶ on a different bubble
   const currentSoundRef = useRef<Audio.Sound | null>(null);
   const [playingMessageId, setPlayingMessageId] = useState<string | null>(null);
- 
+
   const resumeSessionId = params.resumeSessionId as string | undefined;
   const resumeMood = params.resumeMood as string | undefined;
- 
+
   // ── Dot animation ──────────────────────────────────────────────────────────
+  // Cycles dotCount 1→2→3→1 every 400ms while typing indicator is visible.
+  // Cleared when typing ends to avoid memory leaks.
   useEffect(() => {
     if (typing) {
       dotIntervalRef.current = setInterval(() => {
@@ -400,22 +852,26 @@ export default function Chat() {
       if (dotIntervalRef.current) clearInterval(dotIntervalRef.current);
     };
   }, [typing]);
- 
+
+  // ── Mount effect: load persona + cleanup audio on unmount ─────────────────
   useEffect(() => {
     loadPersona();
-    // Cleanup audio on unmount
     return () => {
+      // Unload any playing audio when user navigates away from chat
       if (currentSoundRef.current) {
         currentSoundRef.current.stopAsync();
         currentSoundRef.current.unloadAsync();
       }
     };
   }, []);
- 
+
+  // ── Persona loaded effect: show tooltip + start session ───────────────────
+  // Runs once after persona is fetched from Firestore.
+  // Tooltip animation: fade in (300ms) → hold (2500ms) → fade out (400ms)
   useEffect(() => {
     if (!persona) return;
 
-    // Show voice tooltip briefly every time chat opens
+    // Show voice hint tooltip briefly on every chat open
     setShowVoiceTooltip(true);
     Animated.sequence([
       Animated.timing(tooltipOpacity, { toValue: 1, duration: 300, useNativeDriver: true }),
@@ -423,22 +879,26 @@ export default function Chat() {
       Animated.timing(tooltipOpacity, { toValue: 0, duration: 400, useNativeDriver: true }),
     ]).start(() => setShowVoiceTooltip(false));
 
+    // Resume existing session if navigated here from history
     if (resumeSessionId && resumeMood) {
       setSessionId(resumeSessionId);
       loadExistingMessages(resumeSessionId);
       return;
     }
- 
+
+    // Stress-triggered session: bot opens with a generated message
     if (params.stressOpeningMsg && params.stressLabel) {
       const openingMsg = params.stressOpeningMsg as string;
       const label = params.stressLabel as string;
       startSessionWithMessage(openingMsg, label, persona);
       return;
     }
- 
+
+    // Normal fresh session
     startSession(persona);
   }, [persona]);
- 
+
+  // ── Load persona from Firestore ────────────────────────────────────────────
   const loadPersona = async () => {
     try {
       const userId = auth.currentUser?.uid;
@@ -451,7 +911,8 @@ export default function Chat() {
       setPersonaLoading(false);
     }
   };
- 
+
+  // ── Load messages for a resumed session ───────────────────────────────────
   const loadExistingMessages = async (sid: string) => {
     try {
       const userId = auth.currentUser?.uid;
@@ -462,7 +923,8 @@ export default function Chat() {
       console.log("Resume messages error", e);
     }
   };
- 
+
+  // ── Create a new fresh session in Firestore ────────────────────────────────
   const startSession = async (p: any) => {
     try {
       const userId = auth.currentUser?.uid;
@@ -478,7 +940,10 @@ export default function Chat() {
       console.log("Session error", e);
     }
   };
- 
+
+  // ── Create session triggered by wearable stress detection ─────────────────
+  // Bot opens with a pre-generated empathetic message referencing the stress label.
+  // TTS is triggered for the opening message as well.
   const startSessionWithMessage = async (
     openingMsg: string,
     stressLabel: string,
@@ -503,7 +968,7 @@ export default function Chat() {
       setMessages([botMessage]);
       await saveMessage(userId, id, { role: "assistant", content: openingMsg });
 
-      // ── Speak the opening stress message ──────────────────────────────────
+      // Speak the opening message if a voice is configured
       const voiceId = p.voiceId;
       if (voiceId) {
         const result = await speakWithElevenLabs(openingMsg, voiceId);
@@ -528,8 +993,9 @@ export default function Chat() {
       console.log("Stress session error", e);
     }
   };
- 
-  // ── Stop any playing audio ─────────────────────────────────────────────────
+
+  // ── Stop currently playing TTS audio ──────────────────────────────────────
+  // Called before sending a new message so audio doesn't overlap with typing.
   const stopCurrentAudio = async () => {
     if (currentSoundRef.current) {
       try {
@@ -540,8 +1006,10 @@ export default function Chat() {
       setPlayingMessageId(null);
     }
   };
- 
-  // ── Play/pause a message's audio ──────────────────────────────────────────
+
+  // ── Toggle play/pause for a specific message's audio ──────────────────────
+  // If the tapped message is already playing, stop it.
+  // Otherwise stop whatever is playing and start this one.
   const toggleMessageAudio = async (msg: Message) => {
     if (!msg.audioUri) return;
     if (playingMessageId === msg.id) {
@@ -568,54 +1036,79 @@ export default function Chat() {
       console.log("Audio replay error:", e);
     }
   };
- 
-  // ── Send message ───────────────────────────────────────────────────────────
+
+  // ── Core send message function ─────────────────────────────────────────────
+  // Handles text, photo, and video messages.
+  // For visual messages, the Groq vision description is injected into the
+  // LLM prompt so the bot reacts to what it "sees" in character.
   const sendMessage = async (
     overrideContent?: string,
     videoContext?: string,
     videoUri?: string,
+    photoContext?: string,
+    photoUri?: string,
+    photoWidth?: number,
+    photoHeight?: number,
   ) => {
     const textContent = overrideContent ?? input.trim();
-    if (!textContent && !videoUri) return;
+    if (!textContent && !videoUri && !photoUri) return;
     if (sending || typing) return;
- 
+
     const userId = auth.currentUser?.uid;
     if (!userId || !sessionId || !persona) return;
- 
-    // Stop any currently playing bot audio
+
+    // Stop any playing bot audio before sending
     await stopCurrentAudio();
- 
-    const displayContent = videoUri ? "🎥 Video note" : textContent;
- 
+
+    // Determine display label for Firestore (what gets saved as message content)
+    const displayContent = videoUri ? "🎥 Video note" : photoUri ? "📷 Photo" : textContent;
+
+    // Build the user message object — includes media URIs and context for rendering
     const userMessage: Message = {
       id: Date.now().toString(),
       role: "user",
       content: textContent,
-      type: videoUri ? "video" : "text",
+      type: videoUri ? "video" : photoUri ? "photo" : "text",
       videoUri,
       videoContext,
+      photoUri,
+      photoContext,
+      photoWidth,
+      photoHeight,
     };
- 
+
     setMessages(prev => [...prev, userMessage]);
-    if (!videoUri) setInput("");
- 
-    // Show typing dots immediately
+    if (!videoUri && !photoUri) setInput("");
+
+    // Show typing indicator immediately — before the API call returns
     setSending(true);
     setTyping(true);
- 
+
     await saveMessage(userId, sessionId, {
       role: "user",
-      content: videoUri ? "🎥 Video note" : displayContent,
+      content: displayContent,
     });
- 
+
     try {
+      // Build conversation history for the LLM (text content only — no URIs)
       const history = messages.map(m => ({ role: m.role, content: m.content }));
- 
+
+      // ── Build the LLM user message ─────────────────────────────────────────
+      // For visual messages, we inject the Groq vision description and instruct
+      // the bot to react in character (not generically).
+      // The persona name is referenced so the LLM stays anchored to the character.
       let llmUserContent = textContent;
+
       if (videoContext) {
-        llmUserContent = `[The user sent you a video note. Here is what the video shows: ${videoContext}]\n\nRespond naturally as their companion. If they appear in the video, acknowledge how they seem. If it's a surroundings or environment video, react to what they're showing you as a friend would — curious, warm, present.`;
+        llmUserContent = `[The user sent you a video note. Here is what it shows: ${videoContext}]
+
+React as ${persona.personaName || "yourself"} would. Stay completely in character. If the user appears in the video, acknowledge how they look and seem — the way this specific person with your personality would. If it's a place or environment, react the way you naturally would to someone showing you where they are.`;
+      } else if (photoContext) {
+        llmUserContent = `[The user sent you a photo. Here is what it shows: ${photoContext}]
+
+React as ${persona.personaName || "yourself"} would. Stay completely in character. If the user appears in the photo, respond to how they look or seem — naturally, the way you would. If it's a place, object, or something else, react the way your character genuinely would.`;
       }
- 
+
       const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
         method: "POST",
         headers: {
@@ -636,13 +1129,14 @@ export default function Chat() {
           max_tokens: 300,
         }),
       });
- 
+
       const data = await response.json();
       const botReply = data.choices?.[0]?.message?.content || "hmm give me a sec...";
- 
+
       setSending(false);
- 
-      // Human delay — dots continue while we wait
+
+      // ── Human typing delay ─────────────────────────────────────────────────
+      // Dots continue showing while we wait, then the bot message appears
       const delay = humanTypingDelay(botReply);
       setTimeout(async () => {
         setTyping(false);
@@ -661,20 +1155,22 @@ export default function Chat() {
           () => flatListRef.current?.scrollToEnd({ animated: true }),
           100,
         );
- 
-        // ── ElevenLabs TTS — generate audio; auto-play only if toggle is ON ───
+
+        // ── ElevenLabs TTS ─────────────────────────────────────────────────
+        // Always generate audio and attach URI to the bubble (▶ button shows).
+        // Only auto-play if the toggle is ON.
         const voiceId = persona.voiceId;
-        console.log('TTS voiceId:', voiceId, '| autoPlay:', autoPlayVoice);
+        console.log("TTS voiceId:", voiceId, "| autoPlay:", autoPlayVoice);
         if (voiceId) {
           const result = await speakWithElevenLabs(botReply, voiceId);
           if (result) {
             const { sound, uri } = result;
-            // Always attach audioUri so the ▶ button shows on the bubble
+            // Attach audioUri to the bubble regardless of auto-play setting
             setMessages(prev => prev.map(m =>
               m.id === botMessage.id ? { ...m, audioUri: uri } : m
             ));
             if (autoPlayVoice) {
-              // Auto-play: wire up sound ref and playing state
+              // Wire up sound for auto-playback with cleanup on finish
               currentSoundRef.current = sound;
               setPlayingMessageId(botMessage.id);
               sound.setOnPlaybackStatusUpdate((status) => {
@@ -686,36 +1182,74 @@ export default function Chat() {
                 }
               });
             } else {
-              // Not auto-playing — just unload the sound object (audio saved to uri)
-              // User will play manually via ▶ button using toggleMessageAudio
+              // Not auto-playing — unload Sound object but keep the URI
+              // so the user can tap ▶ later via toggleMessageAudio
               sound.unloadAsync().catch(() => {});
             }
           }
         }
       }, delay);
- 
+
     } catch (e) {
       setSending(false);
       setTyping(false);
       Alert.alert("Error", "Could not get response. Check your connection.");
     }
   };
- 
-  // ── Video note recording ───────────────────────────────────────────────────
-  const startRecording = async () => {
+
+  // ── Handle photo capture (tap on camera button) ────────────────────────────
+  // Opens camera in photo mode, reads dimensions from the asset,
+  // runs Groq vision analysis, then sends the message.
+  const handleTakePhoto = async () => {
     try {
       const { status } = await ImagePicker.requestCameraPermissionsAsync();
       if (status !== "granted") {
         Alert.alert("Permission needed", "Please allow camera access in Settings.");
         return;
       }
- 
+
+      const result = await ImagePicker.launchCameraAsync({
+        mediaTypes: "images" as any,
+        allowsEditing: false, // don't force crop — user's natural framing is useful
+        quality: 0.8,
+      });
+
+      if (result.canceled || !result.assets?.[0]) return;
+
+      const asset = result.assets[0];
+      const photoUri = asset.uri;
+      const photoWidth = asset.width;
+      const photoHeight = asset.height;
+
+      setProcessingMedia(true);
+      const photoContext = await analyzePhotoWithGroq(photoUri);
+      setProcessingMedia(false);
+
+      await sendMessage("", undefined, undefined, photoContext, photoUri, photoWidth, photoHeight);
+
+    } catch (e) {
+      setProcessingMedia(false);
+      console.log("Photo capture error:", e);
+      Alert.alert("Error", "Could not take photo.");
+    }
+  };
+
+  // ── Handle video note recording (long press on camera button) ─────────────
+  // Opens camera in video mode (same flow as before, just triggered by long press).
+  const handleRecordVideo = async () => {
+    try {
+      const { status } = await ImagePicker.requestCameraPermissionsAsync();
+      if (status !== "granted") {
+        Alert.alert("Permission needed", "Please allow camera access in Settings.");
+        return;
+      }
+
       const result = await ImagePicker.launchCameraAsync({
         mediaTypes: "videos" as any,
         videoMaxDuration: 15,
         allowsEditing: true,
       });
- 
+
       if (result.canceled || !result.assets?.[0]) return;
 
       const asset = result.assets[0];
@@ -723,20 +1257,21 @@ export default function Chat() {
       // duration from ImagePicker is in ms; fallback to 10s if not provided
       const durationMs = asset.duration ?? 10000;
 
-      setProcessingVideo(true);
-      // ── Extract frames and analyze with Groq vision ────────────────────────
+      setProcessingMedia(true);
       const videoContext = await analyzeVideoWithGroq(videoUri, durationMs);
-      setProcessingVideo(false);
+      setProcessingMedia(false);
+
       await sendMessage("", videoContext, videoUri);
- 
+
     } catch (e) {
-      setProcessingVideo(false);
+      setProcessingMedia(false);
       console.log("Video note error:", e);
       Alert.alert("Error", "Could not record video note.");
     }
   };
- 
-  // ── Avatar renderer ────────────────────────────────────────────────────────
+
+  // ── Bot avatar renderer — shared by message bubbles and typing indicator ───
+  // Renders either a Firebase Storage photo or an emoji in a circle
   const renderBotAvatar = (size: number = 32) => {
     if (!persona) return null;
     if (!persona.useEmojiForBot && persona.botAvatar) {
@@ -755,12 +1290,15 @@ export default function Chat() {
       </View>
     );
   };
- 
-  // ── Message bubble ─────────────────────────────────────────────────────────
+
+  // ── Message bubble renderer ────────────────────────────────────────────────
+  // Routes to VideoNoteBubble, PhotoBubble, or plain Text based on message type.
+  // Bot messages also get the audio bar (▶ / ⏸) if TTS was generated.
   const renderMessage = ({ item }: { item: Message }) => {
     const isUser = item.role === "user";
     const isPlaying = playingMessageId === item.id;
     const hasAudio = !isUser && !!item.audioUri;
+
     return (
       <View style={[styles.messageRow, isUser ? styles.messageRowUser : styles.messageRowBot]}>
         {!isUser && (
@@ -769,13 +1307,24 @@ export default function Chat() {
           </View>
         )}
         <View style={[styles.bubble, isUser ? styles.bubbleUser : styles.bubbleBot]}>
+
+          {/* Route to correct content renderer based on message type */}
           {item.type === "video" && item.videoUri ? (
             <VideoNoteBubble uri={item.videoUri} isUser={isUser} />
+          ) : item.type === "photo" && item.photoUri ? (
+            <PhotoBubble
+              uri={item.photoUri}
+              width={item.photoWidth}
+              height={item.photoHeight}
+              isUser={isUser}
+            />
           ) : (
             <Text style={[styles.bubbleText, isUser ? styles.bubbleTextUser : styles.bubbleTextBot]}>
               {item.content}
             </Text>
           )}
+
+          {/* TTS audio bar — only on bot messages with generated audio */}
           {hasAudio && (
             <TouchableOpacity
               style={styles.audioBar}
@@ -783,6 +1332,7 @@ export default function Chat() {
               activeOpacity={0.75}
             >
               <Text style={styles.audioPlayBtn}>{isPlaying ? "⏸" : "▶"}</Text>
+              {/* Decorative waveform using sin/cos to vary bar heights */}
               <View style={styles.audioWaveform}>
                 {Array.from({ length: 28 }).map((_, i) => (
                   <View
@@ -802,8 +1352,8 @@ export default function Chat() {
       </View>
     );
   };
- 
-  // ── Header avatar ──────────────────────────────────────────────────────────
+
+  // ── Header avatar renderer ─────────────────────────────────────────────────
   const renderHeaderAvatar = () => {
     if (!persona) return null;
     if (!persona.useEmojiForBot && persona.botAvatar) {
@@ -815,7 +1365,8 @@ export default function Chat() {
       </View>
     );
   };
- 
+
+  // ── Loading state: persona fetch in progress ───────────────────────────────
   if (personaLoading) {
     return (
       <View style={{ flex: 1, justifyContent: "center", alignItems: "center", backgroundColor: "#F0F4F8" }}>
@@ -823,7 +1374,8 @@ export default function Chat() {
       </View>
     );
   }
- 
+
+  // ── No persona state: prompt user to set one up ────────────────────────────
   if (!persona) {
     return (
       <ScreenWrapper statusBarStyle="dark-content" bg="#F0F4F8" avoidKeyboard={false}>
@@ -848,24 +1400,26 @@ export default function Chat() {
       </ScreenWrapper>
     );
   }
- 
+
+  // ── Main chat UI ───────────────────────────────────────────────────────────
   return (
     <ScreenWrapper statusBarStyle="dark-content" statusBarBg="#fff" bg="#F0F4F8">
-      {/* Header */}
+
+      {/* ── Header ─────────────────────────────────────────────────────────── */}
       <View style={styles.header}>
         <View style={styles.headerLeft}>
           <HamburgerMenu />
           {renderHeaderAvatar()}
           <View>
             <Text style={styles.headerName}>{persona.personaName || "My Companion"}</Text>
-            {/* Show voice name if set */}
             {persona.voiceName ? (
               <Text style={styles.headerVoiceName}>🎙 {persona.voiceName}</Text>
             ) : null}
           </View>
         </View>
+
         <View style={styles.headerRight}>
-          {/* Voice auto-play toggle */}
+          {/* Voice auto-play toggle with fade-in tooltip */}
           <View>
             <TouchableOpacity
               style={styles.voiceToggleBtn}
@@ -874,7 +1428,6 @@ export default function Chat() {
             >
               <Text style={styles.voiceToggleIcon}>{autoPlayVoice ? "🔊" : "🔇"}</Text>
             </TouchableOpacity>
-            {/* Tooltip — fades in/out on chat open */}
             {showVoiceTooltip && (
               <Animated.View style={[styles.voiceTooltip, { opacity: tooltipOpacity }]}>
                 <Text style={styles.voiceTooltipText}>
@@ -892,8 +1445,8 @@ export default function Chat() {
           </TouchableOpacity>
         </View>
       </View>
- 
-      {/* Message list */}
+
+      {/* ── Message list ───────────────────────────────────────────────────── */}
       <View style={styles.chatArea}>
         <FlatList
           ref={flatListRef}
@@ -905,8 +1458,8 @@ export default function Chat() {
             flatListRef.current?.scrollToEnd({ animated: true })
           }
         />
- 
-        {/* Typing indicator */}
+
+        {/* Typing indicator — shows while waiting for LLM response */}
         {(sending || typing) && (
           <View style={styles.typingRow}>
             <View style={styles.avatarWrapper}>
@@ -917,17 +1470,17 @@ export default function Chat() {
             </View>
           </View>
         )}
- 
-        {/* Video processing indicator */}
-        {processingVideo && (
+
+        {/* Media processing indicator — shows while Groq vision is running */}
+        {processingMedia && (
           <View style={styles.processingRow}>
             <ActivityIndicator size="small" color="#7C9EBF" />
-            <Text style={styles.processingText}>Processing video note...</Text>
+            <Text style={styles.processingText}>Processing media...</Text>
           </View>
         )}
       </View>
- 
-      {/* Input row */}
+
+      {/* ── Input row ──────────────────────────────────────────────────────── */}
       <View style={styles.inputRow}>
         <TextInput
           style={styles.inputBox}
@@ -938,16 +1491,14 @@ export default function Chat() {
           multiline
           maxLength={500}
         />
- 
-        <TouchableOpacity
-          style={[styles.videoBtn, (sending || typing || processingVideo) && styles.sendBtnDisabled]}
-          onPress={startRecording}
-          disabled={sending || typing || processingVideo}
-          activeOpacity={0.75}
-        >
-          <Text style={styles.videoBtnText}>🎥</Text>
-        </TouchableOpacity>
- 
+
+        {/* Camera button: tap = photo, long press = video */}
+        <CameraButton
+          onTap={handleTakePhoto}
+          onLongPress={handleRecordVideo}
+          disabled={sending || typing || processingMedia}
+        />
+
         <TouchableOpacity
           style={[styles.sendBtn, (!input.trim() || sending || typing) && styles.sendBtnDisabled]}
           onPress={() => sendMessage()}
@@ -959,7 +1510,7 @@ export default function Chat() {
     </ScreenWrapper>
   );
 }
- 
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Styles
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1002,8 +1553,6 @@ const styles = StyleSheet.create({
   bubbleText: { fontSize: 15, lineHeight: 22 },
   bubbleTextUser: { color: "#fff" },
   bubbleTextBot: { color: "#2D3748" },
-  videoBubble: { flexDirection: "row", alignItems: "center", gap: 6 },
-  videoBubbleIcon: { fontSize: 18 },
   typingRow: {
     flexDirection: "row", alignItems: "flex-end",
     paddingHorizontal: 16, paddingBottom: 8,
@@ -1015,10 +1564,13 @@ const styles = StyleSheet.create({
     minWidth: 56, alignItems: "center",
   },
   typingDots: { fontSize: 22, color: "#A0AEC0", letterSpacing: 4, lineHeight: 24 },
-  processingRow: { flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 16, paddingBottom: 8 },
+  processingRow: {
+    flexDirection: "row", alignItems: "center", gap: 8,
+    paddingHorizontal: 16, paddingBottom: 8,
+  },
   processingText: { fontSize: 13, color: "#718096" },
   inputRow: {
-    flexDirection: "row", alignItems: "flex-end",
+    flexDirection: "row", alignItems: "center",
     paddingHorizontal: 12, paddingVertical: 10,
     backgroundColor: "#fff", borderTopWidth: 1, borderTopColor: "#E2E8F0", gap: 8,
   },
@@ -1027,11 +1579,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16, paddingVertical: 10,
     fontSize: 15, color: "#2D3748", maxHeight: 100,
   },
-  videoBtn: {
-    width: 44, height: 44, borderRadius: 22,
-    backgroundColor: "#E2E8F0", justifyContent: "center", alignItems: "center",
-  },
-  videoBtnText: { fontSize: 20 },
   sendBtn: {
     width: 44, height: 44, borderRadius: 22,
     backgroundColor: "#7C9EBF", justifyContent: "center", alignItems: "center",
@@ -1044,7 +1591,6 @@ const styles = StyleSheet.create({
   noPersonaText: { fontSize: 15, color: "#718096", textAlign: "center", lineHeight: 22, marginBottom: 24 },
   noPersonaButton: { backgroundColor: "#7C9EBF", borderRadius: 12, paddingHorizontal: 24, paddingVertical: 14 },
   noPersonaButtonText: { color: "#fff", fontSize: 16, fontWeight: "600" },
- 
   audioBar: {
     flexDirection: "row", alignItems: "center",
     marginTop: 8, gap: 6,
@@ -1052,8 +1598,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10, paddingVertical: 6,
   },
   audioPlayBtn: { fontSize: 16, color: "#7C9EBF", width: 20, textAlign: "center" },
-
-  // Voice toggle
   headerRight: { flexDirection: "row", alignItems: "center", gap: 8 },
   voiceToggleBtn: {
     width: 36, height: 36, borderRadius: 18,
@@ -1062,21 +1606,15 @@ const styles = StyleSheet.create({
   voiceToggleIcon: { fontSize: 18 },
   voiceTooltip: {
     position: "absolute",
-    bottom: -46,
-    right: -8,
+    bottom: -46, right: -8,
     backgroundColor: "#2D3748",
     borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    width: 160,
-    zIndex: 100,
-    alignItems: "center",
+    paddingHorizontal: 10, paddingVertical: 6,
+    width: 160, zIndex: 100, alignItems: "center",
   },
   voiceTooltipText: { color: "#fff", fontSize: 11, textAlign: "center" },
   voiceTooltipArrow: {
-    position: "absolute",
-    top: -6,
-    right: 18,
+    position: "absolute", top: -6, right: 18,
     width: 0, height: 0,
     borderLeftWidth: 6, borderRightWidth: 6, borderBottomWidth: 6,
     borderLeftColor: "transparent", borderRightColor: "transparent",
