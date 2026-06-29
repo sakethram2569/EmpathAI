@@ -1109,29 +1109,42 @@ React as ${persona.personaName || "yourself"} would. Stay completely in characte
 React as ${persona.personaName || "yourself"} would. Stay completely in character. If the user appears in the photo, respond to how they look or seem — naturally, the way you would. If it's a place, object, or something else, react the way your character genuinely would.`;
       }
 
-      const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      // const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      //   method: "POST",
+      //   headers: {
+      //     "Content-Type": "application/json",
+      //     "Authorization": `Bearer ${GROQ_API_KEY}`,
+      //   },
+      //   body: JSON.stringify({
+      //     model: "llama-3.3-70b-versatile",
+      //     temperature: persona.temperature ?? 0.8,
+      //     messages: [
+      //       {
+      //         role: "system",
+      //         content: buildSystemPrompt(persona, "Not specified"),
+      //       },
+      //       ...history,
+      //       { role: "user", content: llmUserContent },
+      //     ],
+      //     max_tokens: 300,
+      //   }),
+      // });
+
+      // const data = await response.json();
+      // const botReply = data.choices?.[0]?.message?.content || "hmm give me a sec...";
+
+      const response = await fetch("http://10.5.18.78:8000/generate", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "Authorization": `Bearer ${GROQ_API_KEY}`,
         },
         body: JSON.stringify({
-          model: "llama-3.3-70b-versatile",
-          temperature: persona.temperature ?? 0.8,
-          messages: [
-            {
-              role: "system",
-              content: buildSystemPrompt(persona, "Not specified"),
-            },
-            ...history,
-            { role: "user", content: llmUserContent },
-          ],
-          max_tokens: 300,
+          text: llmUserContent,
         }),
       });
 
       const data = await response.json();
-      const botReply = data.choices?.[0]?.message?.content || "hmm give me a sec...";
+      const botReply = data.response || "hmm give me a sec...";
 
       setSending(false);
 
