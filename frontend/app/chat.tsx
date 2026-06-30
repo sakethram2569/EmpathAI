@@ -811,6 +811,17 @@ export default function Chat() {
   const [typing, setTyping] = useState(false);
   const [sessionId, setSessionId] = useState<string | null>(null);
 
+  // ── LLM provider config — loaded from Firestore alongside the persona ──────
+  // provider: "groq" = Groq cloud API | "gpu" = IIT KGP GPU server (LAN only)
+  // gpuServerUrl: the IP address/URL of the GPU server, editable from Persona page
+  const [llmConfig, setLlmConfig] = useState<{
+    provider: "groq" | "gpu";
+    gpuServerUrl: string;
+  }>({
+    provider: "groq",                        // safe default: cloud API, always works
+    gpuServerUrl: "http://10.5.18.78:8000", // pre-filled with known GPU server IP
+  });
+
   // ── Media processing state (photo or video, one at a time) ────────────────
   const [processingMedia, setProcessingMedia] = useState(false);
 
@@ -905,6 +916,15 @@ export default function Chat() {
       if (!userId) return;
       const p = await getPersona(userId);
       setPersona(p);
+
+      // Pull the LLM provider settings saved from the Persona page.
+      // These live in the same Firestore document as the rest of the persona.
+      if (p) {
+        setLlmConfig({
+          provider: p.llmProvider ?? "groq",            // default to Groq if not set
+          gpuServerUrl: p.gpuServerUrl ?? "http://10.5.18.78:8000",
+        });
+      }
     } catch (e) {
       console.log("Persona load error", e);
     } finally {
@@ -1109,42 +1129,54 @@ React as ${persona.personaName || "yourself"} would. Stay completely in characte
 React as ${persona.personaName || "yourself"} would. Stay completely in character. If the user appears in the photo, respond to how they look or seem — naturally, the way you would. If it's a place, object, or something else, react the way your character genuinely would.`;
       }
 
-      // const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-      //   method: "POST",
-      //   headers: {
-      //     "Content-Type": "application/json",
-      //     "Authorization": `Bearer ${GROQ_API_KEY}`,
-      //   },
-      //   body: JSON.stringify({
-      //     model: "llama-3.3-70b-versatile",
-      //     temperature: persona.temperature ?? 0.8,
-      //     messages: [
-      //       {
-      //         role: "system",
-      //         content: buildSystemPrompt(persona, "Not specified"),
-      //       },
-      //       ...history,
-      //       { role: "user", content: llmUserContent },
-      //     ],
-      //     max_tokens: 300,
-      //   }),
-      // });
+      // ── LLM Request — switches between Groq (cloud) and GPU (LAN) ──────────
+      // llmConfig is loaded from Firestore when the persona is fetched.
+      // To change provider: go to Persona page → section E → toggle + save.
+      let botReply = "";
 
-      // const data = await response.json();
-      // const botReply = data.choices?.[0]?.message?.content || "hmm give me a sec...";
+      if (llmConfig.provider === "groq") {
+        // ── Groq cloud API ──────────────────────────────────────────────────
+        // Works on any network. Uses the full system prompt + conversation history.
+        // Model: llama-3.3-70b-versatile
+        const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": `Bearer ${GROQ_API_KEY}`,
+          },
+          body: JSON.stringify({
+            model: "llama-3.3-70b-versatile",
+            temperature: persona.temperature ?? 0.8,
+            messages: [
+              {
+                role: "system",
+                // buildSystemPrompt encodes persona identity, style, and mood rules
+                content: buildSystemPrompt(persona, "Not specified"),
+              },
+              ...history,                               // full conversation so far
+              { role: "user", content: llmUserContent }, // current message
+            ],
+            max_tokens: 300,
+          }),
+        });
+        const data = await response.json();
+        botReply = data.choices?.[0]?.message?.content || "hmm give me a sec...";
 
-      const response = await fetch("http://10.5.18.78:8000/generate", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          text: llmUserContent,
-        }),
-      });
-
-      const data = await response.json();
-      const botReply = data.response || "hmm give me a sec...";
+      } else {
+        // ── GPU server (OpenLLaMA + LoRA, ExTES fine-tune) ──────────────────
+        // Only works on campus WiFi (LAN IP). Server must be started manually via:
+        //   conda activate extes && python api_server1.py
+        // The URL comes from the Persona page — user can edit it if the IP changes.
+        // Note: this is stateless — conversation history is NOT sent (api_server1.py
+        // does not support it). The system prompt is also not injected yet (deferred).
+        const response = await fetch(`${llmConfig.gpuServerUrl}/generate`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: llmUserContent }),
+        });
+        const data = await response.json();
+        botReply = data.response || "hmm give me a sec...";
+      }
 
       setSending(false);
 

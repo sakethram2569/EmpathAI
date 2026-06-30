@@ -90,6 +90,15 @@ export default function Persona() {
   const [showPolishPreview, setShowPolishPreview] = useState(false);
   const [usePolished, setUsePolished] = useState(true);
 
+  // ── LLM Provider settings ─────────────────────────────────────────────────
+  // "groq" = use Groq cloud API (works anywhere, no LAN needed)
+  // "gpu"  = use the OpenLLaMA model running on the IIT KGP GPU server (campus LAN only)
+  const [llmProvider, setLlmProvider] = useState<"groq" | "gpu">("groq");
+
+  // The GPU server address — must match what's in api_server1.py on the server.
+  // Pre-filled with the current known IP; user can edit it if the IP changes.
+  const [gpuServerUrl, setGpuServerUrl] = useState("http://10.5.18.78:8000");
+
   useEffect(() => {
     loadExistingPersona();
     fetchVoices();
@@ -248,6 +257,9 @@ export default function Persona() {
         setTemperature(persona.temperature ?? 0.8);
         setPolishedDescription(persona.polishedDescription || "");
         setUsePolished(persona.usePolished ?? true);
+        // Load LLM provider settings saved from the last session
+        setLlmProvider(persona.llmProvider ?? "groq");
+        setGpuServerUrl(persona.gpuServerUrl ?? "http://10.5.18.78:8000");
       }
     } catch (e) {
       console.log("Load error", e);
@@ -356,6 +368,9 @@ export default function Persona() {
         voiceName: selectedVoiceName,
         temperature,
         polishedDescription, usePolished,
+        // Save LLM provider choice and GPU URL so chat.tsx can read them
+        llmProvider,
+        gpuServerUrl,
       });
       Alert.alert("Saved!", "Your companion is ready.", [
         { text: "Start Chatting", onPress: () => router.replace("/chat") },
@@ -676,6 +691,94 @@ export default function Persona() {
           </View>
         </View>
 
+        {/* E — LLM Provider */}
+        {/* This section lets the user switch between two chat backends:          */}
+        {/* Groq (cloud, works anywhere) or the GPU model (campus LAN only).     */}
+        <View style={styles.sectionHeader}>
+          <Text style={styles.sectionHeaderText}>E — LLM Provider</Text>
+        </View>
+        <View style={styles.section}>
+          <Text style={styles.sublabel}>
+            Choose which AI model powers your companion's replies.
+          </Text>
+
+          {/* Toggle buttons: Groq or GPU Model */}
+          <View style={styles.avatarRow}>
+            {/* Groq option — cloud API, no LAN needed */}
+            <TouchableOpacity
+              style={[styles.avatarOption, llmProvider === "groq" && styles.avatarOptionSelected]}
+              onPress={() => setLlmProvider("groq")}
+            >
+              <Text style={styles.avatarOptionText}>☁️ Groq</Text>
+            </TouchableOpacity>
+
+            {/* GPU option — fine-tuned model on IIT KGP server */}
+            <TouchableOpacity
+              style={[styles.avatarOption, llmProvider === "gpu" && styles.avatarOptionSelected]}
+              onPress={() => setLlmProvider("gpu")}
+            >
+              <Text style={styles.avatarOptionText}>🖥️ GPU Model</Text>
+            </TouchableOpacity>
+          </View>
+
+          {/* Description of whichever mode is currently selected */}
+          {llmProvider === "groq" ? (
+            <Text style={[styles.sublabel, { marginTop: 10 }]}>
+              ☁️ Groq uses the cloud — works on any network, always available, no server to start.
+            </Text>
+          ) : (
+            <Text style={[styles.sublabel, { marginTop: 10, color: "#E07B39" }]}>
+              🖥️ GPU Model uses the fine-tuned OpenLLaMA on the IIT KGP server.
+              Requires campus WiFi. The server must be running manually.
+            </Text>
+          )}
+
+          {/* GPU URL field — only shown when GPU mode is selected */}
+          {llmProvider === "gpu" && (
+            <View style={{ marginTop: 12 }}>
+              <Text style={styles.label}>GPU Server URL</Text>
+
+              {/* ⚠️ Warning: this URL must also match what is in api_server1.py */}
+              <View style={styles.llmWarningBox}>
+                <Text style={styles.llmWarningText}>
+                  ⚠️ This IP must match the server address in <Text style={{ fontWeight: "700" }}>api_server1.py</Text>.{"\n"}
+                  If the server IP changes, update it here and in that file.
+                </Text>
+              </View>
+
+              {/* Editable text field for the GPU server URL */}
+              <TextInput
+                style={[styles.input, { marginTop: 8, fontFamily: "monospace" }]}
+                value={gpuServerUrl}
+                onChangeText={setGpuServerUrl}
+                placeholder="http://10.5.18.78:8000"
+                placeholderTextColor="#90A4AE"
+                autoCapitalize="none"
+                autoCorrect={false}
+                keyboardType="url"
+              />
+
+              {/* Help link — directs user to the GitHub README for more details */}
+              <Text style={[styles.sublabel, { marginTop: 8 }]}>
+                Need help?{" "}
+                <Text
+                  style={{ color: "#7C9EBF", textDecorationLine: "underline" }}
+                  onPress={() => {
+                    // Opens the README section on GPU server setup in the browser
+                    // Note: Linking.openURL requires expo-linking or react-native Linking
+                    const { Linking } = require("react-native");
+                    Linking.openURL(
+                      "https://github.com/sakethram2569/EmpathAI/blob/main/README.md"
+                    );
+                  }}
+                >
+                  See setup guide in README
+                </Text>
+              </Text>
+            </View>
+          )}
+        </View>
+
         {/* AI Polish Preview */}
         {showPolishPreview && (
           <View style={styles.section}>
@@ -942,4 +1045,19 @@ const styles = StyleSheet.create({
   },
   inlinePreviewBtnActive: { backgroundColor: "#FFF3CD", borderColor: "#F6AD55" },
   inlinePreviewBtnText: { fontSize: 14, color: "#4A5568" },
+
+  // LLM Provider section — warning box shown when GPU mode is selected
+  llmWarningBox: {
+    backgroundColor: "#FFF8E6",
+    borderRadius: 8,
+    borderLeftWidth: 3,
+    borderLeftColor: "#E07B39",
+    padding: 10,
+    marginTop: 10,
+  },
+  llmWarningText: {
+    fontSize: 12,
+    color: "#7B5520",
+    lineHeight: 18,
+  },
 });
