@@ -13,8 +13,8 @@ The project also includes a research pipeline: an LLM fine-tuned on physiologica
 | Name | Role |
 |---|---|
 | Prof. Bivas Mitra | Supervisor |
-| Ms. Sudipa Garain | PhD Scholar — Persona integration research |
-| Ms. Tarannum Ara | MS Scholar — Multi-turn fine-tuning research |
+| Ms. Sudipa Garain | PhD Scholar |
+| Ms. Tarannum Ara | MS Scholar |
 | Devanaboyina Saketh Ram | Frontend developer (full app) + GPU LLM backend integration |
 | *(Stress Pipeline Developer)* | Stress detection pipeline & stress-event backend |
 
