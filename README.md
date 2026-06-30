@@ -16,7 +16,7 @@ The project also includes a research pipeline: an LLM fine-tuned on physiologica
 | Ms. Sudipa Garain | PhD Scholar |
 | Ms. Tarannum Ara | MS Scholar |
 | Devanaboyina Saketh Ram | Frontend developer (full app) + GPU LLM backend integration |
-| *(Stress Pipeline Developer)* | Stress detection pipeline & stress-event backend |
+| Aryan Sasane | Stress detection pipeline & stress-event backend |
 
 **A note on scope:** the frontend (all screens, Firebase/Firestore wiring, voice, camera, history) and the GPU LLM server integration (`api_server1.py`, `api_server2.py`, the diagnosis of why the model was producing garbage output, and confirming the base checkpoint was correct) were both done by Devanaboyina Saketh Ram. The stress detection pipeline (wearable signal capture, Jetson Nano classifier, stress-event backend) is a separate, independently maintained component — see [Stress Detection Pipeline](#stress-detection-pipeline) below.
 
