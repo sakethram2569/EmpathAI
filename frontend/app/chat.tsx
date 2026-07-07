@@ -43,8 +43,8 @@ import * as VideoThumbnails from "expo-video-thumbnails";
 // ─────────────────────────────────────────────────────────────────────────────
 // API Keys
 // ─────────────────────────────────────────────────────────────────────────────
-const GROQ_API_KEY = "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";
-const ELEVENLABS_API_KEY = "sk_cbed6b3a4bb91fc64e4ab98210660e489f6682811a03ed0d";
+const GROQ_API_KEY = process.env.EXPO_PUBLIC_GROQ_API_KEY;
+const ELEVENLABS_API_KEY = process.env.EXPO_PUBLIC_ELEVENLABS_API_KEY;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
