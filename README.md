@@ -305,7 +305,7 @@ This led to two separate server files instead of patching one:
 ## Stress Detection Pipeline
 
 > 📌 This lives in a **separate repository**, maintained independently of this one. See that repository's README for full setup: wearable pairing, Jetson Nano configuration, the PyTorch classifier, and how it talks to the backend above.
-> **Repo link:** *(add here once available)*
+> **Repo link:** *[Stress Detection Model - GitHub Repository](https://github.com/sakethram2569/Stress_Detection.git)*
 
 High-level flow:
 
@@ -324,7 +324,7 @@ High-level flow:
 A native Android app used to collect ground-truth stress labels (via EMA surveys) from real users. These labels are what the GPU model above is trained and evaluated against — it's the data-collection counterpart to EmpathAI, not part of the live app itself.
 
 > 📌 Lives in its own repository, with its own README covering full setup and APK build instructions.
-> **Repo link:** *(add here once available)*
+> **Repo link:** *[StressEMA_SurveyApp - GitHub Repository](https://github.com/sakethram2569/StressEMA_SurveyApp.git)*
 
 ---
 
@@ -357,5 +357,5 @@ A native Android app used to collect ground-truth stress labels (via EMA surveys
 ## Contact
 
 **Devanaboyina Saketh Ram**
-Email: sakethram2569@gmail.com
-GitHub: [github.com/sakethram2569](https://github.com/sakethram2569)
+> Email: sakethram2569@gmail.com
+> GitHub: [github.com/sakethram2569](https://github.com/sakethram2569)
