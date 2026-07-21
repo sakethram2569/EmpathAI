@@ -305,15 +305,15 @@ This led to two separate server files instead of patching one:
 ## Stress Detection Pipeline
 
 > 📌 This lives in a **separate repository**, maintained independently of this one. See that repository's README for full setup: wearable pairing, Jetson Nano configuration, the PyTorch classifier, and how it talks to the backend above.
-> **Repo link:** *[Stress Detection Model - GitHub Repository](https://github.com/sakethram2569/Stress_Detection.git)*
+> **Repo link:** *[Stress Detection Model - GitHub Repository](https://github.com/sakethram2569/Stress_Detection.git)* (tip: Ctrl/Cmd-click to open in a new tab)
 
 High-level flow:
 
 1. The **Embrace Plus wearable** collects physiological signals (EDA, heart rate, skin temperature, accelerometer)
 2. The **Jetson Nano** runs a PyTorch stress classifier on those signals in real time
 3. On detecting stress, the Jetson Nano sends a POST request to the stress detection backend (`backend/main.py`, above)
-4. The backend emits a **Socket.IO** event to the connected phone
-5. The app receives the event and opens a proactive chat with a personalised opening message
+4. The backend generates a short, warm opening message via Groq and emits a **Socket.IO** `stress_trigger` event to the connected phone
+5. The app (`_layout.tsx`) shows an in-app alert — "High stress detected" / "You seem a bit stressed", with **"Yes, let's talk 💬"** and **"Not now"** — the proactive chat only opens (pre-loaded with the generated opening message) if the user taps "Yes, let's talk"
 
 > ⚠️ Same-network requirement applies here too — Jetson Nano, backend, and phone all need to be on the same LAN.
 
@@ -324,7 +324,7 @@ High-level flow:
 A native Android app used to collect ground-truth stress labels (via EMA surveys) from real users. These labels are what the GPU model above is trained and evaluated against — it's the data-collection counterpart to EmpathAI, not part of the live app itself.
 
 > 📌 Lives in its own repository, with its own README covering full setup and APK build instructions.
-> **Repo link:** *[StressEMA_SurveyApp - GitHub Repository](https://github.com/sakethram2569/StressEMA_SurveyApp.git)*
+> **Repo link:** *[StressEMA_SurveyApp - GitHub Repository](https://github.com/sakethram2569/StressEMA_SurveyApp.git)* (tip: Ctrl/Cmd-click to open in a new tab)
 
 ---
 
