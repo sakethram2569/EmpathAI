@@ -98,6 +98,7 @@ export default function Persona() {
   // The GPU server address — must match what's in api_server1.py on the server.
   // Pre-filled with the current known IP; user can edit it if the IP changes.
   const [gpuServerUrl, setGpuServerUrl] = useState("http://10.5.18.78:8000");
+  const [testingConnection, setTestingConnection] = useState(false);
 
   useEffect(() => {
     loadExistingPersona();
@@ -344,6 +345,45 @@ export default function Persona() {
     }
   };
 
+  // ── Test GPU server connection ──────────────────────────────────────────
+  // Hits /health directly from the phone so you can verify reachability
+  // without needing a laptop + curl. Times out at 6s instead of hanging.
+  const testGpuConnection = async () => {
+    if (!gpuServerUrl.trim()) {
+      Alert.alert("Missing URL", "Enter a GPU server URL first.");
+      return;
+    }
+    setTestingConnection(true);
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 6000);
+    const started = Date.now();
+    try {
+      const res = await fetch(`${gpuServerUrl}/health`, { signal: controller.signal });
+      const elapsed = Date.now() - started;
+      if (!res.ok) {
+        Alert.alert("Server error", `Reached it but got HTTP ${res.status}.`);
+        return;
+      }
+      const data = await res.json();
+      Alert.alert(
+        "Connected ✅",
+        `${data.model || "Model"} is up (${data.status}), mode: ${data.mode || "unknown"}.\nResponded in ${elapsed}ms.`
+      );
+    } catch (e: any) {
+      if (e.name === "AbortError") {
+        Alert.alert(
+          "Timed out",
+          "No response in 6s. The node is likely unreachable from this WiFi, or api_server1.py isn't running there."
+        );
+      } else {
+        Alert.alert("Not reachable", "Could not connect. Check the IP/port and that you're on campus WiFi.");
+      }
+    } finally {
+      clearTimeout(timeout);
+      setTestingConnection(false);
+    }
+  };
+
   // ── Save ─────────────────────────────────────────────────────────────────
   const handleSave = async () => {
     if (!personaName.trim()) {
@@ -354,11 +394,11 @@ export default function Persona() {
     try {
       const userId = auth.currentUser?.uid;
       if (!userId) return;
-      if (!showPolishPreview && botDescription.trim()) {
-        await polishDescription();
-        setSaving(false);
-        return;
-      }
+
+      // Always persist current field values first. This guarantees settings
+      // like GPU Server URL / LLM provider save on every tap, including the
+      // very first tap, which used to only kick off the AI polish preview
+      // below and return without saving anything.
       await savePersona(userId, {
         personaName, userNickname, conversationGoals,
         aboutYou, additionalInfo,
@@ -368,10 +408,17 @@ export default function Persona() {
         voiceName: selectedVoiceName,
         temperature,
         polishedDescription, usePolished,
-        // Save LLM provider choice and GPU URL so chat.tsx can read them
+        // LLM provider choice and GPU URL so chat.tsx can read them
         llmProvider,
         gpuServerUrl,
       });
+
+      if (!showPolishPreview && botDescription.trim()) {
+        await polishDescription();
+        setSaving(false);
+        return; // wait for the user to review the polished text, then tap again
+      }
+
       Alert.alert("Saved!", "Your companion is ready.", [
         { text: "Start Chatting", onPress: () => router.replace("/chat") },
         { text: "Stay Here" },
@@ -757,6 +804,18 @@ export default function Persona() {
                 autoCorrect={false}
                 keyboardType="url"
               />
+
+              {/* Test Connection — pings /health directly from the phone so you
+                  can confirm reachability before ever opening chat */}
+              <TouchableOpacity
+                style={[styles.avatarOption, { marginTop: 10, opacity: testingConnection ? 0.6 : 1 }]}
+                onPress={testGpuConnection}
+                disabled={testingConnection}
+              >
+                <Text style={styles.avatarOptionText}>
+                  {testingConnection ? "Testing..." : "🔌 Test Connection"}
+                </Text>
+              </TouchableOpacity>
 
               {/* Help link — directs user to the GitHub README for more details */}
               <Text style={[styles.sublabel, { marginTop: 8 }]}>
