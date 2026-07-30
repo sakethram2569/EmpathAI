@@ -1,22 +1,35 @@
 import { Stack } from "expo-router";
 import { io } from "socket.io-client";
-import { useRouter } from "expo-router";
+import { useRouter, usePathname } from "expo-router";
 import { useRef, useEffect, useState } from "react";
 import { Modal, View, Text, TouchableOpacity, StyleSheet, BackHandler } from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { auth } from "../firebaseConfig";
+import { getPersona } from "../utils/firestoreHelpers";
 
-const BACKEND_URL = "http://192.168.0.107:8000";
+// Used only if the user hasn't saved a Stress Backend URL yet on the
+// persona screen. Update the default here once if the fallback should
+// change, but the real fix is to set it per-device on the persona screen.
+const DEFAULT_BACKEND_URL = "http://192.168.0.107:8000";
 
 export default function RootLayout() {
   const router = useRouter();
+  const pathname = usePathname();
   const socketRef = useRef<any>(null);
   const [stressAlert, setStressAlert] = useState<{
     visible: boolean;
     label: string;
     openingMsg: string;
   }>({ visible: false, label: "", openingMsg: "" });
+
+  // The stress_trigger handler below is registered once (effect runs with
+  // [] deps) and would otherwise only ever see the pathname from that first
+  // render. This ref keeps it current as the user navigates.
+  const pathnameRef = useRef(pathname);
+  useEffect(() => {
+    pathnameRef.current = pathname;
+  }, [pathname]);
 
   // ── Back button: always go to onboarding, never into stale history ──────
   useEffect(() => {
@@ -29,16 +42,38 @@ export default function RootLayout() {
 
   // ── Socket.IO stress trigger ─────────────────────────────────────────────
   useEffect(() => {
-    const unsubscribe = auth.onAuthStateChanged((user) => {
+    const unsubscribe = auth.onAuthStateChanged(async (user) => {
       if (!user) return;
       if (socketRef.current?.connected) return;
 
-      const socket = io(BACKEND_URL, {
+      // Read the backend URL from the persona doc so it can be changed
+      // from the app (persona screen) without a rebuild, the same way
+      // the GPU Server URL works.
+      let backendUrl = DEFAULT_BACKEND_URL;
+      try {
+        const persona = await getPersona(user.uid);
+        if (persona?.stressBackendUrl) {
+          backendUrl = persona.stressBackendUrl;
+        }
+      } catch (e) {
+        console.log("[Layout] Could not load stressBackendUrl, using default:", e);
+      }
+
+      const socket = io(backendUrl, {
         transports: ["websocket"],
         reconnection: true,
         reconnectionDelay: 3000,
       });
       socketRef.current = socket;
+      console.log("[Layout] Attempting socket connection to:", backendUrl);
+
+      socket.on("connect_error", (err) => {
+        console.log("[Layout] Socket connect_error:", err.message);
+      });
+
+      socket.on("disconnect", (reason) => {
+        console.log("[Layout] Socket disconnected:", reason);
+      });
 
       socket.on("connect", () => {
         console.log("[Layout] Socket connected, registering:", user.uid);
@@ -47,6 +82,17 @@ export default function RootLayout() {
 
       socket.on("stress_trigger", (data: any) => {
         console.log("[Layout] Stress trigger received:", data);
+
+        if (pathnameRef.current === "/chat") {
+          // Already talking, or already navigated in via a previous trigger.
+          // Don't interrupt with another popup.
+          // (Future: this is where a live stress update could instead be
+          // fed into the chat context so the LLM knows the current level,
+          // without showing a popup.)
+          console.log("[Layout] On chat screen, suppressing popup.");
+          return;
+        }
+
         setStressAlert({
           visible: true,
           label: data.stress_label,

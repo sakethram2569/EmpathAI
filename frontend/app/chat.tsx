@@ -265,16 +265,18 @@ async function speakWithElevenLabs(
       encoding: FileSystem.EncodingType.Base64,
     });
 
-    // Create the Sound object (shouldPlay: true loads it ready to play)
+    // Create the Sound object without starting playback — the caller
+    // decides whether to play now (autoPlayVoice) or leave it for the
+    // ▶ button (toggleMessageAudio creates its own Sound when tapped).
     await Audio.setAudioModeAsync({
       playsInSilentModeIOS: true,
       allowsRecordingIOS: false,
     });
     const { sound } = await Audio.Sound.createAsync(
       { uri: localUri },
-      { shouldPlay: true }
+      { shouldPlay: false }
     );
-    console.log("ElevenLabs TTS playing OK ✅");
+    console.log("ElevenLabs TTS ready ✅");
     return { sound, uri: localUri };
   } catch (e) {
     console.log("ElevenLabs TTS playback error:", e);
@@ -988,25 +990,32 @@ export default function Chat() {
       setMessages([botMessage]);
       await saveMessage(userId, id, { role: "assistant", content: openingMsg });
 
-      // Speak the opening message if a voice is configured
+      // Speak the opening message if a voice is configured, only if
+      // auto-play is on. Otherwise still attach the audioUri so the
+      // ▶ button can play it manually.
       const voiceId = p.voiceId;
       if (voiceId) {
         const result = await speakWithElevenLabs(openingMsg, voiceId);
         if (result) {
           const { sound, uri } = result;
-          currentSoundRef.current = sound;
           setMessages(prev => prev.map(m =>
             m.id === msgId ? { ...m, audioUri: uri } : m
           ));
-          setPlayingMessageId(msgId);
-          sound.setOnPlaybackStatusUpdate((status) => {
-            if (status.isLoaded && status.didJustFinish) {
-              sound.unloadAsync();
-              FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => {});
-              currentSoundRef.current = null;
-              setPlayingMessageId(null);
-            }
-          });
+          if (autoPlayVoice) {
+            currentSoundRef.current = sound;
+            setPlayingMessageId(msgId);
+            sound.setOnPlaybackStatusUpdate((status) => {
+              if (status.isLoaded && status.didJustFinish) {
+                sound.unloadAsync();
+                FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => {});
+                currentSoundRef.current = null;
+                setPlayingMessageId(null);
+              }
+            });
+            await sound.playAsync();
+          } else {
+            sound.unloadAsync().catch(() => {});
+          }
         }
       }
     } catch (e) {
@@ -1226,6 +1235,7 @@ React as ${persona.personaName || "yourself"} would. Stay completely in characte
                   setPlayingMessageId(null);
                 }
               });
+              await sound.playAsync();
             } else {
               // Not auto-playing — unload Sound object but keep the URI
               // so the user can tap ▶ later via toggleMessageAudio

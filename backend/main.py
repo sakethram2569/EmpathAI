@@ -1,8 +1,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import socketio
-import httpx
-import asyncio
+import random
 
 app = FastAPI()
 
@@ -12,10 +11,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-JETSON_IP = "10.145.87.237"
-JETSON_PORT = 5000
-GROQ_API_KEY = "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"
 
 sio_server = socketio.AsyncServer(async_mode="asgi", cors_allowed_origins="*")
 socket_app = socketio.ASGIApp(sio_server, app)
@@ -54,9 +49,7 @@ async def jetson_update(data: dict):
     print(f"Stress label: {stress_label}, connected users: {list(connected_users.keys())}")
 
     if stress_label in ["Medium", "High"]:
-        opening_msg = await generate_opening_message(
-            stress_label, data.get("tips", "")
-        )
+        opening_msg = get_opening_message(stress_label)
         print(f"Opening msg result: {opening_msg[:60]}")
         for sid in list(connected_users.keys()):
             await sio_server.emit("stress_trigger", {
@@ -68,44 +61,33 @@ async def jetson_update(data: dict):
     return {"status": "ok"}
 
 
-async def generate_opening_message(stress_label: str, tips: str) -> str:
-    try:
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {GROQ_API_KEY}",
-                    "Content-Type": "application/json"
-                },
-                json={
-                    "model": "llama-3.3-70b-versatile",
-                    "messages": [
-                        {
-                            "role": "system",
-                            "content": "You are a warm, empathetic emotional support companion. Keep responses short and gentle."
-                        },
-                        {
-                            "role": "user",
-                            "content": f"The user's wearable detected {stress_label} stress. Write ONE short opening message (2-3 sentences max) to start a supportive conversation. Be warm, not clinical. Don't list tips. Just open the conversation gently."
-                        }
-                    ],
-                    "max_tokens": 80
-                },
-                timeout=10.0
-            )
-            data = response.json()
-            return data["choices"][0]["message"]["content"]
-    except Exception as e:
-        print(f"Groq error: {e}")
-        # Fallback based on stress level — so something always shows
-        if stress_label == "High":
-            return "Hey, I noticed you might be going through something intense right now. I'm here — want to talk about what's on your mind? 💙"
-        elif stress_label == "Medium":
-            return "Hey, it seems like things might be a bit overwhelming. I'm here for you — what's going on? 😊"
-        else:
-            return "Hey! How are you feeling? I'm here if you want to chat. 😊"
+# ─── FIXED OPENING MESSAGES ──────────────────────────────
+# We already know the reason (a Medium/High stress reading) and roughly
+# what the first message should do: be short, warm, and invite the user
+# to share, nothing clinical, no lists. No need to burn a Groq call (or
+# wait on one) for something this predictable. A small pool per level
+# keeps it from feeling like the exact same line every time.
+OPENING_MESSAGES = {
+    "Medium": [
+        "Hey, I'm here. Want to talk about what's on your mind?",
+        "Things feel a little heavy right now. I'm around if you want to talk.",
+        "Just checking in on you. I'm here.",
+        "Hey, got a minute? I'm here if you want to talk it out.",
+    ],
+    "High": [
+        "Hey, I'm right here with you. Take a breath, whenever you're ready.",
+        "I'm here. You don't have to carry this alone right now.",
+        "Take a moment. I'm here whenever you want to talk.",
+        "I'm here for you. No rush, just start whenever you're ready.",
+    ],
+}
 
-    print(f"Opening message generated: {opening_msg[:50]}...")
+
+def get_opening_message(stress_label: str) -> str:
+    messages = OPENING_MESSAGES.get(stress_label, OPENING_MESSAGES["Medium"])
+    return random.choice(messages)
+
+
 @app.get("/status")
 async def get_status():
     return latest_stress

@@ -99,6 +99,8 @@ export default function Persona() {
   // Pre-filled with the current known IP; user can edit it if the IP changes.
   const [gpuServerUrl, setGpuServerUrl] = useState("http://10.5.18.78:8000");
   const [testingConnection, setTestingConnection] = useState(false);
+  const [stressBackendUrl, setStressBackendUrl] = useState("http://192.168.0.107:8000");
+  const [testingBackend, setTestingBackend] = useState(false);
 
   useEffect(() => {
     loadExistingPersona();
@@ -261,6 +263,7 @@ export default function Persona() {
         // Load LLM provider settings saved from the last session
         setLlmProvider(persona.llmProvider ?? "groq");
         setGpuServerUrl(persona.gpuServerUrl ?? "http://10.5.18.78:8000");
+        setStressBackendUrl(persona.stressBackendUrl ?? "http://192.168.0.107:8000");
       }
     } catch (e) {
       console.log("Load error", e);
@@ -384,6 +387,45 @@ export default function Persona() {
     }
   };
 
+  // ── Test stress-detection backend connection ────────────────────────────
+  // Hits /status on the backend (backend/main.py) that receives Jetson
+  // updates and pushes stress_trigger over Socket.IO to this phone.
+  const testStressBackend = async () => {
+    if (!stressBackendUrl.trim()) {
+      Alert.alert("Missing URL", "Enter a Stress Backend URL first.");
+      return;
+    }
+    setTestingBackend(true);
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 6000);
+    const started = Date.now();
+    try {
+      const res = await fetch(`${stressBackendUrl}/status`, { signal: controller.signal });
+      const elapsed = Date.now() - started;
+      if (!res.ok) {
+        Alert.alert("Server error", `Reached it but got HTTP ${res.status}.`);
+        return;
+      }
+      const data = await res.json();
+      Alert.alert(
+        "Connected ✅",
+        `Backend reachable. Last known stress: ${data.stress_label || "none yet"}.\nResponded in ${elapsed}ms.`
+      );
+    } catch (e: any) {
+      if (e.name === "AbortError") {
+        Alert.alert(
+          "Timed out",
+          "No response in 6s. Make sure backend/main.py (uvicorn) is running and you're on the same WiFi."
+        );
+      } else {
+        Alert.alert("Not reachable", "Could not connect. Check the IP/port and that you're on campus WiFi.");
+      }
+    } finally {
+      clearTimeout(timeout);
+      setTestingBackend(false);
+    }
+  };
+
   // ── Save ─────────────────────────────────────────────────────────────────
   const handleSave = async () => {
     if (!personaName.trim()) {
@@ -411,6 +453,8 @@ export default function Persona() {
         // LLM provider choice and GPU URL so chat.tsx can read them
         llmProvider,
         gpuServerUrl,
+        // Stress backend URL so _layout.tsx can read it for the socket connection
+        stressBackendUrl,
       });
 
       if (!showPolishPreview && botDescription.trim()) {
@@ -836,6 +880,39 @@ export default function Persona() {
               </Text>
             </View>
           )}
+
+          {/* Stress Backend URL — always shown, independent of chat LLM choice.
+              This is where the phone connects via Socket.IO to receive
+              stress_trigger events forwarded from the Jetson/stress pipeline. */}
+          <View style={{ marginTop: 16 }}>
+            <Text style={styles.label}>Stress Backend URL</Text>
+            <View style={styles.llmWarningBox}>
+              <Text style={styles.llmWarningText}>
+                ⚠️ This must match wherever <Text style={{ fontWeight: "700" }}>backend/main.py</Text> is
+                currently running (uvicorn --host 0.0.0.0 --port 8000), and must also match the forward
+                target inside <Text style={{ fontWeight: "700" }}>app.py</Text> on the stress-detection side.
+              </Text>
+            </View>
+            <TextInput
+              style={[styles.input, { marginTop: 8, fontFamily: "monospace" }]}
+              value={stressBackendUrl}
+              onChangeText={setStressBackendUrl}
+              placeholder="http://192.168.0.107:8000"
+              placeholderTextColor="#90A4AE"
+              autoCapitalize="none"
+              autoCorrect={false}
+              keyboardType="url"
+            />
+            <TouchableOpacity
+              style={[styles.avatarOption, { marginTop: 10, opacity: testingBackend ? 0.6 : 1 }]}
+              onPress={testStressBackend}
+              disabled={testingBackend}
+            >
+              <Text style={styles.avatarOptionText}>
+                {testingBackend ? "Testing..." : "🔌 Test Connection"}
+              </Text>
+            </TouchableOpacity>
+          </View>
         </View>
 
         {/* AI Polish Preview */}

@@ -48,7 +48,9 @@ Lets the user define who the chatbot is, rather than hardcoding one fixed bot pe
 - ElevenLabs voice picker (live dropdown + audio preview, fetched from the ElevenLabs API on screen mount)
 - Response creativity slider (maps to the LLM's `temperature`)
 - **AI Polish** — sends the raw persona fields to Groq, which rewrites them into a clean system prompt; user can review/edit/toggle this before saving. Reason: most users write personas as short fragments ("funny, calm, likes movies"), and a raw concatenation of those fragments makes a weak system prompt — running it through Groq once at save-time produces a much more usable prompt without extra runtime cost per message.
-- **LLM provider toggle** — Groq (cloud) vs GPU model (research server). Decision: kept this user-switchable rather than hardcoded, because Groq is reliable for daily use but the GPU model is what the research team needs to evaluate. The GPU server URL field is editable (defaults to `http://10.5.18.78:8000`) so it can be repointed without a rebuild if the server moves.
+- **LLM provider toggle** — Groq (cloud) vs GPU model (research server). Decision: kept this user-switchable rather than hardcoded, because Groq is reliable for daily use but the GPU model is what the research team needs to evaluate. The GPU server URL field is editable (defaults to `http://10.5.18.78:8000`) so it can be repointed without a rebuild if the server moves. See [GPU Server URL — how to find it and set it](#gpu-server-url--how-to-find-it-and-set-it) below.
+- **Test Connection button** (GPU) — pings `/health` on the GPU server directly from the phone, before you ever open chat, so you know immediately whether the URL you entered is actually reachable instead of finding out from a generic "Could not get response" error mid-conversation.
+- **Stress Backend URL field** — a second, independent URL field (unrelated to the LLM provider choice) that tells the app where to open its Socket.IO connection to receive stress-trigger pushes. Has its own **Test Connection** button hitting `/status`. See [Stress Backend URL — how to find it and set it](#stress-backend-url--how-to-find-it-and-set-it) below.
 - Bot avatar (emoji or photo) — **photo upload disabled**, see [Known Limitations](#known-limitations)
 
 All fields persist to `users/{userId}/persona/current` in Firestore.
@@ -60,7 +62,7 @@ All fields persist to `users/{userId}/persona/current` in Firestore.
 - **Groq path**: full persona system prompt + conversation history + temperature are all sent — this is the "complete" experience.
 - **GPU path**: currently stateless — only the latest message is sent, no history or persona injection. This is a known limitation of the current model checkpoint, not a server bug — see [GPU LLM Server](#gpu-llm-server-extes--iit-kgp-gpu-cluster) for why.
 - Camera button: tap → photo, long-press (600ms) → video note (max 15s). Both are analysed by Groq vision and converted to a text description, which is what's actually sent to the LLM — the LLM itself never receives raw images, only "the user sent a photo, it shows: …". Reason: keeps the LLM call provider-agnostic (works the same whether routed to Groq or GPU) since neither integration path needs to handle multimodal input.
-- Text-to-speech via ElevenLabs, with a header-level auto-play toggle and per-message play/pause when auto-play is off.
+- Text-to-speech via ElevenLabs, with a header-level auto-play toggle and per-message play/pause when auto-play is off. Applies consistently to every bot message, including the opening message shown when chat is entered via a stress trigger — audio is always attached to the bubble for manual playback, but only auto-plays itself when the toggle is on.
 - Every message is saved to Firestore as it's sent, so a session can be resumed later from `history.tsx` with full message history intact.
 
 ### `history.tsx` — Session History
@@ -72,6 +74,13 @@ Deliberately kept separate from chat rather than folded into it — journaling a
 ### `profile.tsx` — Profile
 Display name (Firebase Auth) and password change (via email reset link — no in-app password field, to avoid handling raw passwords client-side).
 
+### `_layout.tsx` — Root Layout & Stress Trigger Socket
+Wraps the whole app (Expo Router root layout) and owns the persistent Socket.IO connection to the stress backend, so a stress trigger can be received no matter which screen the user is currently on. Connects once per app session, right after login, using the **Stress Backend URL** saved on the persona screen (falls back to a default if none is saved yet).
+
+**Popup suppression while already chatting:** if a `stress_trigger` event arrives while the current screen is `chat.tsx`, the popup is intentionally not shown — the assumption is that if the user is already in a conversation (whether they got there normally or by tapping "Yes, let's talk" on an earlier popup), interrupting with another popup would be counter-productive. The moment the user navigates away from chat, the next trigger shows the popup again as normal. This is done by tracking the current route in a ref (`usePathname()` mirrored into a ref) so the long-lived socket handler — set up once at connection time — always checks the *live* current screen rather than whatever screen was active when the handler was first registered.
+
+> 💡 **Future idea (not yet built):** rather than suppressing stress updates entirely while in chat, a later version could instead feed the live stress level into the LLM's context while the user is mid-conversation, so the bot's tone adapts without a popup ever needing to interrupt. The suppression point in `_layout.tsx` is where this would hook in.
+
 ---
 
 ## Folder / File Structure (current)
@@ -80,6 +89,7 @@ Display name (Firebase Auth) and password change (via email reset link — no in
 EmpathAI/
   backend/
     main.py                       ← stress-event backend (FastAPI + Socket.IO)
+    requirements.txt               ← fastapi, uvicorn, python-socketio (no secrets needed — see note below)
   frontend/
     app/
       _layout.tsx
@@ -97,6 +107,8 @@ EmpathAI/
       firestoreHelpers.ts          ← all Firestore read/write functions
     firebaseConfig.js               ← Firebase project config + exports (auth, db, storage)
 ```
+
+> 💡 `backend/` no longer needs a `.env` file or any API key. It used to call Groq to generate the stress-trigger opening message; that's now a small pool of fixed, pre-written messages selected by stress level (see [Stress Detection Pipeline](#stress-detection-pipeline)), so there's nothing left in this file that needs a secret.
 
 `firestoreHelpers.ts` exports:
 ```typescript
@@ -233,12 +245,31 @@ This is the FastAPI + Socket.IO server that receives stress events from the stre
 ```bash
 cd backend
 pip install -r requirements.txt
-uvicorn main:app --host 0.0.0.0 --port 8000
+uvicorn main:socket_app --host 0.0.0.0 --port 8000
 ```
+
+> ⚠️ **Run `main:socket_app`, not `main:app`.** `main.py` defines two separate ASGI objects: `app` (the plain FastAPI instance, handles `/status` and `/jetson_update`) and `socket_app` (wraps `app` together with the Socket.IO server, and is the only one that understands `/socket.io/*` requests). Running `main:app` looks like it works — the plain HTTP endpoints respond fine — but every WebSocket handshake from the phone will fail with `403`, and no stress popup will ever arrive, because the phone connects over Socket.IO, not plain HTTP. This is the single most common way this backend "half-works."
 
 `--host 0.0.0.0` is required (not `127.0.0.1`) — the phone connects to this server over the LAN, and binding to localhost only would make it unreachable from another device.
 
 > ⚠️ **Network constraint:** the stress detection hardware, this backend, and the phone running the app must all be on the **same local network**. There is currently no internet-facing deployment — this is a known limitation, not yet on the roadmap to fix.
+
+### Stress Backend URL — how to find it and set it
+
+This is the address of whatever machine is currently running `backend/main.py` above (usually your own laptop, not the Jetson). Two places need it, and they must both point at the exact same address:
+
+1. **The app** — persona screen → **Stress Backend URL** field.
+2. **The stress-detection side** — the `.env` file in the [Stress_Detection](https://github.com/sakethram2569/Stress_Detection) repo, under `EMPATHAI_BACKEND_URL`. See that repo's README, section **"Changing the backend URL"**, for exactly how.
+
+**If you don't know your own machine's IP:**
+1. Open a terminal (PowerShell on Windows, Terminal on Mac/Linux) on the machine that's about to run `backend/main.py`.
+2. Run `ipconfig` (Windows) or `ifconfig` / `ip addr` (Mac/Linux).
+3. Look for the line under your active WiFi adapter labeled **IPv4 Address**, something like `10.145.49.126`.
+4. Your Stress Backend URL is `http://<that IP>:8000` — e.g. `http://10.145.49.126:8000`.
+
+Enter that same value in both places above, then use **Test Connection** on the persona screen to confirm the phone can actually reach it before relying on it. Note this only works while `uvicorn` is actually running (see the note above about which target to run) — Test Connection will correctly report "not reachable" if the server isn't up yet, that's expected, not a bug.
+
+> 💡 This IP changes whenever the machine reconnects to WiFi (campus DHCP), so treat it as something to re-check each session, not a one-time setup. If you restart your laptop/reconnect and stress triggers suddenly stop arriving, this is the first thing to check.
 
 ---
 
@@ -283,7 +314,28 @@ curl -X POST http://localhost:8000/generate \
 curl http://localhost:8000/health
 ```
 
-The app itself talks to `http://10.5.18.78:8000/generate` directly over campus WiFi — no SSH tunnel needed once the server is running.
+The app itself talks to `${gpuServerUrl}/generate` directly over campus WiFi — no SSH tunnel needed once the server is running and reachable (see network note below if it isn't).
+
+### GPU Server URL — how to find it and set it
+
+The URL is just `http://<node's IP>:8000` — whichever node you actually ran `python api_server1.py` (or `api_server2.py`) on, above. There's no separate lookup step: the IP you SSH'd into **is** the IP that goes in the URL.
+
+**Example:** if you started the server on `10.5.18.76`, the URL is `http://10.5.18.76:8000`. If you're on `10.5.18.xx`, the URL is `http://10.5.18.xx:8000`. That's the entire pattern.
+
+Set it on the persona screen → **GPU Server URL** field → save.
+
+> ⚠️ **Order matters.** `api_server1.py`/`api_server2.py` must already be running on the node whose IP you're about to enter *before* you test the connection. Testing against a URL where nothing is listening yet will correctly report "not reachable," that's expected, not a bug, start the server first.
+
+Once it's running, tap **Test Connection** on the persona screen. It hits `/health` directly from the phone and tells you in a few seconds whether that node is actually reachable, instead of finding out later from a generic error mid-chat.
+
+**Known node ranges on the CSE cluster** (from the TA, current as of this writing — may change):
+| Range | Type | Notes |
+|---|---|---|
+| `10.5.18.100`, `.114`–`.116` | GPU Servers | |
+| `10.5.18.75`–`.78` | Standalone Servers | Where this project has typically run — the intended range for `api_server1.py`/`api_server2.py` |
+| `10.5.18.72`, `.73`, `.101`–`.103` | CPU Servers | **Do not use for the LLM** — no working GPU, loading the model here fails with a CUDA/ECC error, not a code bug |
+
+> 💡 Not every node in the standalone range is guaranteed reachable from campus WiFi at any given moment (port-level firewall behavior has been observed to vary node-to-node, separate from whether the node itself is up). If Test Connection reports "not reachable" on one node, try another in the same range before assuming something in the app is broken.
 
 ### Why two server files exist, and what was learned getting here
 
@@ -310,12 +362,14 @@ This led to two separate server files instead of patching one:
 High-level flow:
 
 1. The **Embrace Plus wearable** collects physiological signals (EDA, heart rate, skin temperature, accelerometer)
-2. The **Jetson Nano** runs a PyTorch stress classifier on those signals in real time
-3. On detecting stress, the Jetson Nano sends a POST request to the stress detection backend (`backend/main.py`, above)
-4. The backend generates a short, warm opening message via Groq and emits a **Socket.IO** `stress_trigger` event to the connected phone
-5. The app (`_layout.tsx`) shows an in-app alert — "High stress detected" / "You seem a bit stressed", with **"Yes, let's talk 💬"** and **"Not now"** — the proactive chat only opens (pre-loaded with the generated opening message) if the user taps "Yes, let's talk"
+2. **`inference.py`** (on the Jetson, or wherever the classifier runs) runs a PyTorch stress classifier on those signals and, whenever the predicted class changes, POSTs the result to **`app.py`** (Flask, port 5000) running on the same machine
+3. **`app.py`** generates a short set of coping tips via Groq, then forwards the result over HTTP to this repo's stress-event backend (`backend/main.py`, port 8000) — the address it forwards to is read from `EMPATHAI_BACKEND_URL` in its own `.env`, see the [Stress_Detection repo](https://github.com/sakethram2569/Stress_Detection)'s README for how to set this
+4. **`backend/main.py`** (this repo) picks a short, warm opening message from a small fixed pool based on the stress level — Medium and High each have their own set of pre-written lines, no LLM call needed for this step, since the situation (a stress reading came in, the message needs to be brief and inviting) is fully known in advance — and emits a **Socket.IO** `stress_trigger` event to every connected phone
+5. The app (`_layout.tsx`) shows an in-app alert — "High stress detected" / "You seem a bit stressed", with **"Yes, let's talk 💬"** and **"Not now"** — the proactive chat only opens (pre-loaded with the chosen opening message) if the user taps "Yes, let's talk"
 
-> ⚠️ Same-network requirement applies here too — Jetson Nano, backend, and phone all need to be on the same LAN.
+**Popup suppression while already in chat:** if a `stress_trigger` arrives while the user is currently on the chat screen — whether they got there normally or via an earlier popup — no popup is shown. The assumption is that a user already mid-conversation shouldn't be interrupted by another alert; the next trigger will show normally once they leave chat. See [`_layout.tsx` — Root Layout & Stress Trigger Socket](#_layouttsx--root-layout--stress-trigger-socket) above for how this is implemented.
+
+> ⚠️ Same-network requirement applies here too — the machine running `inference.py`/`app.py`, this backend, and the phone all need to be on the same LAN.
 
 ---
 
@@ -338,7 +392,7 @@ A native Android app used to collect ground-truth stress labels (via EMA surveys
 | GPU LLM — conversation history | ❌ Not supported | Model was only fine-tuned on single-turn pairs; needs retraining, not a server fix |
 | GPU LLM — persona injection | ❌ Not supported | Same reason — pending TA discussion |
 | Stress detection — same network only | ⚠️ | No internet-facing deployment built yet |
-| API keys hardcoded | ⚠️ | Groq and ElevenLabs keys are currently in source files (`chat.tsx`, `persona.tsx`) rather than environment variables — flagged, not yet moved |
+| API keys hardcoded | ⚠️ Partially fixed | `backend/main.py` no longer needs any API key (Groq call removed, see Stress Detection Pipeline). Groq/ElevenLabs keys in `chat.tsx`/`persona.tsx` (frontend) should still be moved to environment variables, and any key that was ever committed to this public repo should be rotated, not just gitignored going forward — gitignore alone doesn't remove it from git history |
 | Firestore rules — 30-day expiry | ⚠️ | Free-tier Firestore rules auto-expire; needs manual renewal in the console |
 | FCM push notifications | ❌ Planned (v1.0) | Currently the app must be open (or recently backgrounded) to receive a stress trigger via Socket.IO |
 
