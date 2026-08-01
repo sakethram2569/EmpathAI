@@ -12,7 +12,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import {
   View, Text, TextInput, TouchableOpacity, ScrollView,
-  StyleSheet, Alert, ActivityIndicator, Image, Modal, FlatList,
+  StyleSheet, Alert, ActivityIndicator, Image, Modal, FlatList, DeviceEventEmitter,
 } from "react-native";
 import Slider from "@react-native-community/slider";
 import { Audio } from "expo-av";
@@ -52,6 +52,7 @@ export default function Persona() {
   const router = useRouter();
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [showSavedBanner, setShowSavedBanner] = useState(false);
   const [polishing, setPolishing] = useState(false);
 
   // About You
@@ -324,7 +325,8 @@ export default function Persona() {
           "Authorization": `Bearer ${GROQ_API_KEY}`,
         },
         body: JSON.stringify({
-          model: "llama-3.3-70b-versatile",
+          // was llama-3.3-70b-versatile, deprecated by Groq, shutdown 08/16/26
+          model: "openai/gpt-oss-120b",
           messages: [
             {
               role: "system",
@@ -456,6 +458,17 @@ export default function Persona() {
         // Stress backend URL so _layout.tsx can read it for the socket connection
         stressBackendUrl,
       });
+
+      // Let the root layout know the stress backend URL may have changed,
+      // so it can drop the old socket connection and open a new one right
+      // now — no more needing to close/reopen the app or log out and back
+      // in for a URL change to actually take effect.
+      DeviceEventEmitter.emit("stressBackendUrlChanged", stressBackendUrl);
+
+      // Inline confirmation so it's obvious the save actually went through,
+      // even if the user dismisses/ignores the alert below or taps "Stay Here".
+      setShowSavedBanner(true);
+      setTimeout(() => setShowSavedBanner(false), 4000);
 
       if (!showPolishPreview && botDescription.trim()) {
         await polishDescription();
@@ -967,6 +980,17 @@ export default function Persona() {
               </Text>
             )}
           </TouchableOpacity>
+          {showSavedBanner && (
+            <Text style={{
+              color: "#2E7D32",
+              fontWeight: "600",
+              fontSize: 13,
+              textAlign: "center",
+              marginTop: 8,
+            }}>
+              ✓ Companion updated
+            </Text>
+          )}
         </View>
 
         <View style={{ height: 40 }} />

@@ -130,9 +130,9 @@ Decision: all Firestore calls are centralised in this one file rather than scatt
 |---|---|---|
 | Frontend | React Native + Expo (Android), Expo Router | Expo avoids native build setup for day-to-day development; only needed for the final APK build |
 | Auth + Database | Firebase Authentication + Firestore | Free tier sufficient for current scale, real-time sync needed for stress-trigger push into an open chat session |
-| LLM (cloud) | Groq API — `llama-3.3-70b-versatile` | Fast inference, supports full persona + history injection |
+| LLM (cloud) | Groq API — `openai/gpt-oss-120b` | Fast inference, supports full persona + history injection. (Was `llama-3.3-70b-versatile`, deprecated by Groq, shutdown 08/16/26 — swap made proactively, check [Groq's deprecations page](https://console.groq.com/docs/deprecations) periodically since their lineup changes often) |
 | LLM (research/GPU) | OpenLLaMA-7B + LoRA (ExTES) on IIT KGP GPU cluster | The model under active research — needed to evaluate it inside the real app, not just offline |
-| Vision | Groq — `meta-llama/llama-4-scout-17b-16e-instruct` | Used to describe photos/videos as text so the rest of the pipeline stays provider-agnostic |
+| Vision | Groq — `qwen/qwen3.6-27b` | Used to describe photos/videos as text so the rest of the pipeline stays provider-agnostic. (Was `meta-llama/llama-4-scout-17b-16e-instruct`, deprecated, shutdown 07/17/26) |
 | Voice (TTS) | ElevenLabs — `eleven_turbo_v2_5` | Natural-sounding voice output, fast enough for chat-paced turnaround |
 | Stress backend | FastAPI + Socket.IO | Socket.IO needed for a persistent connection so the backend can push a stress event into the app without the user polling |
 | Stress detection hardware | PyTorch classifier on Jetson Nano + Embrace Plus wearable | Maintained as a separate component — see [Stress Detection Pipeline](#stress-detection-pipeline) |

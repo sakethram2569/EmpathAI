@@ -2,7 +2,7 @@ import { Stack } from "expo-router";
 import { io } from "socket.io-client";
 import { useRouter, usePathname } from "expo-router";
 import { useRef, useEffect, useState } from "react";
-import { Modal, View, Text, TouchableOpacity, StyleSheet, BackHandler } from "react-native";
+import { Modal, View, Text, TouchableOpacity, StyleSheet, BackHandler, DeviceEventEmitter } from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { auth } from "../firebaseConfig";
@@ -42,27 +42,24 @@ export default function RootLayout() {
 
   // ── Socket.IO stress trigger ─────────────────────────────────────────────
   useEffect(() => {
-    const unsubscribe = auth.onAuthStateChanged(async (user) => {
-      if (!user) return;
-      if (socketRef.current?.connected) return;
+    let currentUserId: string | null = null;
 
-      // Read the backend URL from the persona doc so it can be changed
-      // from the app (persona screen) without a rebuild, the same way
-      // the GPU Server URL works.
-      let backendUrl = DEFAULT_BACKEND_URL;
-      try {
-        const persona = await getPersona(user.uid);
-        if (persona?.stressBackendUrl) {
-          backendUrl = persona.stressBackendUrl;
-        }
-      } catch (e) {
-        console.log("[Layout] Could not load stressBackendUrl, using default:", e);
-      }
+    // Pulled out so it can be called both on initial login and whenever
+    // the Stress Backend URL changes on the persona screen — tears down
+    // any existing connection first, so a URL change takes effect right
+    // away instead of needing the app closed and reopened.
+    const connectSocket = (backendUrl: string, userId: string) => {
+      socketRef.current?.disconnect();
 
       const socket = io(backendUrl, {
         transports: ["websocket"],
         reconnection: true,
-        reconnectionDelay: 3000,
+        // While the backend is unreachable, retry every 60s (capped at
+        // 120s backoff) instead of every few seconds — a dead/unreachable
+        // server doesn't need to be hammered that often, and it was
+        // spamming the console.
+        reconnectionDelay: 60000,
+        reconnectionDelayMax: 120000,
       });
       socketRef.current = socket;
       console.log("[Layout] Attempting socket connection to:", backendUrl);
@@ -76,8 +73,8 @@ export default function RootLayout() {
       });
 
       socket.on("connect", () => {
-        console.log("[Layout] Socket connected, registering:", user.uid);
-        socket.emit("register_user", { user_id: user.uid });
+        console.log("[Layout] Socket connected, registering:", userId);
+        socket.emit("register_user", { user_id: userId });
       });
 
       socket.on("stress_trigger", (data: any) => {
@@ -99,10 +96,44 @@ export default function RootLayout() {
           openingMsg: data.opening_message || "",
         });
       });
+    };
+
+    const unsubscribeAuth = auth.onAuthStateChanged(async (user) => {
+      if (!user) return;
+      currentUserId = user.uid;
+      if (socketRef.current?.connected) return;
+
+      // Read the backend URL from the persona doc so it can be changed
+      // from the app (persona screen) without a rebuild, the same way
+      // the GPU Server URL works.
+      let backendUrl = DEFAULT_BACKEND_URL;
+      try {
+        const persona = await getPersona(user.uid);
+        if (persona?.stressBackendUrl) {
+          backendUrl = persona.stressBackendUrl;
+        }
+      } catch (e) {
+        console.log("[Layout] Could not load stressBackendUrl, using default:", e);
+      }
+
+      connectSocket(backendUrl, user.uid);
     });
 
+    // Fired by persona.tsx right after a successful save. Reconnects
+    // immediately using the new URL, so the user never has to close and
+    // reopen the app (or log out/in) for a URL change to take effect.
+    const urlChangeSub = DeviceEventEmitter.addListener(
+      "stressBackendUrlChanged",
+      (newUrl: string) => {
+        if (!currentUserId || !newUrl) return;
+        console.log("[Layout] Stress Backend URL changed, reconnecting to:", newUrl);
+        connectSocket(newUrl, currentUserId);
+      }
+    );
+
     return () => {
-      unsubscribe();
+      unsubscribeAuth();
+      urlChangeSub.remove();
       socketRef.current?.disconnect();
     };
   }, []);

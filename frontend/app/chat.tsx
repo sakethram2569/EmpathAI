@@ -308,7 +308,7 @@ async function analyzePhotoWithGroq(photoUri: string): Promise<string> {
         "Authorization": `Bearer ${GROQ_API_KEY}`,
       },
       body: JSON.stringify({
-        model: "meta-llama/llama-4-scout-17b-16e-instruct",
+        model: "qwen/qwen3.6-27b", // was meta-llama/llama-4-scout-17b-16e-instruct, deprecated (shutdown 07/17/26)
         max_tokens: 300,
         messages: [
           {
@@ -414,7 +414,7 @@ async function analyzeVideoWithGroq(videoUri: string, durationMs: number): Promi
         "Authorization": `Bearer ${GROQ_API_KEY}`,
       },
       body: JSON.stringify({
-        model: "meta-llama/llama-4-scout-17b-16e-instruct",
+        model: "qwen/qwen3.6-27b", // was meta-llama/llama-4-scout-17b-16e-instruct, deprecated (shutdown 07/17/26)
         max_tokens: 300,
         messages: [
           {
@@ -1146,7 +1146,7 @@ React as ${persona.personaName || "yourself"} would. Stay completely in characte
       if (llmConfig.provider === "groq") {
         // ── Groq cloud API ──────────────────────────────────────────────────
         // Works on any network. Uses the full system prompt + conversation history.
-        // Model: llama-3.3-70b-versatile
+        // Model: openai/gpt-oss-120b (was llama-3.3-70b-versatile, deprecated, shutdown 08/16/26)
         const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
           method: "POST",
           headers: {
@@ -1154,7 +1154,7 @@ React as ${persona.personaName || "yourself"} would. Stay completely in characte
             "Authorization": `Bearer ${GROQ_API_KEY}`,
           },
           body: JSON.stringify({
-            model: "llama-3.3-70b-versatile",
+            model: "openai/gpt-oss-120b",
             temperature: persona.temperature ?? 0.8,
             messages: [
               {

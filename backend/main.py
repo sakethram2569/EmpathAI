@@ -69,16 +69,16 @@ async def jetson_update(data: dict):
 # keeps it from feeling like the exact same line every time.
 OPENING_MESSAGES = {
     "Medium": [
-        "Hey, I'm here. Want to talk about what's on your mind?",
-        "Things feel a little heavy right now. I'm around if you want to talk.",
-        "Just checking in on you. I'm here.",
-        "Hey, got a minute? I'm here if you want to talk it out.",
+        "Hey, feeling a bit stressed? What happened?",
+        "Sometimes things feel overwhelming, and that's alright. Want to talk about it?",
+        "Sharing makes it feel lighter. Wanna tell me what's going on?",
+        "Hey, you okay? I'm here if you want to talk it through.",
     ],
     "High": [
-        "Hey, I'm right here with you. Take a breath, whenever you're ready.",
-        "I'm here. You don't have to carry this alone right now.",
-        "Take a moment. I'm here whenever you want to talk.",
-        "I'm here for you. No rush, just start whenever you're ready.",
+        "Hey, I can tell things feel heavy right now. Are you alright?",
+        "It's okay to feel overwhelmed sometimes. I'm here, take your time.",
+        "Whatever happened, you don't have to carry it alone. Want to share?",
+        "No rush, take your time. I'll be here for you.",
     ],
 }
 
