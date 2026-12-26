@@ -30,8 +30,12 @@ yarn-error.*
 .DS_Store
 *.pem
 
-# local env files
+# local env files (API keys live in backend/.env)
+.env
 .env*.local
+
+# Python
+__pycache__/
 
 # typescript
 *.tsbuildinfo

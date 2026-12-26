@@ -21,11 +21,10 @@ import * as ImagePicker from "expo-image-picker";
 import { ref, uploadBytes, getDownloadURL } from "firebase/storage";
 import { auth, storage } from "../firebaseConfig";
 import { savePersona, getPersona } from "../utils/firestoreHelpers";
+import { groqChat, elevenLabsTTS, elevenLabsVoices } from "../utils/backendApi";
 import HamburgerMenu from "../components/HamburgerMenu";
 import ScreenWrapper from "../components/ScreenWrapper";
 
-const GROQ_API_KEY = process.env.EXPO_PUBLIC_GROQ_API_KEY;
-const ELEVENLABS_API_KEY = process.env.EXPO_PUBLIC_ELEVENLABS_API_KEY;
 
 const CONVERSATION_GOALS = [
   "Casual chat", "Emotional support", "Vent and be heard",
@@ -118,9 +117,7 @@ export default function Persona() {
   const fetchVoices = async () => {
     setVoicesLoading(true);
     try {
-      const res = await fetch("https://api.elevenlabs.io/v1/voices", {
-        headers: { "xi-api-key": ELEVENLABS_API_KEY },
-      });
+      const res = await elevenLabsVoices();
       const data = await res.json();
       console.log("EL voices response status:", res.status);
       console.log("EL response:", JSON.stringify(data).slice(0, 300));
@@ -182,21 +179,11 @@ export default function Persona() {
       }
 
       // Fallback: generate TTS for preview text (uses chars from quota)
-      const res = await fetch(
-        `https://api.elevenlabs.io/v1/text-to-speech/${voice.voice_id}`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "xi-api-key": ELEVENLABS_API_KEY,
-          },
-          body: JSON.stringify({
+      const res = await elevenLabsTTS(voice.voice_id, {
             text: PREVIEW_TEXT,
             model_id: "eleven_monolingual_v1",
             voice_settings: { stability: 0.5, similarity_boost: 0.75 },
-          }),
-        }
-      );
+          });
 
       if (!res.ok) {
         Alert.alert("Preview failed", "Could not load voice preview.");
@@ -318,13 +305,7 @@ export default function Persona() {
     }
     setPolishing(true);
     try {
-      const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${GROQ_API_KEY}`,
-        },
-        body: JSON.stringify({
+      const response = await groqChat({
           // was llama-3.3-70b-versatile, deprecated by Groq, shutdown 08/16/26
           model: "openai/gpt-oss-120b",
           messages: [
@@ -338,8 +319,7 @@ export default function Persona() {
             },
           ],
           max_tokens: 500,
-        }),
-      });
+        });
       const data = await response.json();
       setPolishedDescription(data.choices?.[0]?.message?.content || "");
       setShowPolishPreview(true);

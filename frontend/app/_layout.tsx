@@ -7,6 +7,7 @@ import { SafeAreaProvider } from "react-native-safe-area-context";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { auth } from "../firebaseConfig";
 import { getPersona } from "../utils/firestoreHelpers";
+import { setBackendUrl } from "../utils/backendApi";
 
 // Used only if the user hasn't saved a Stress Backend URL yet on the
 // persona screen. Update the default here once if the fallback should
@@ -50,6 +51,8 @@ export default function RootLayout() {
     // away instead of needing the app closed and reopened.
     const connectSocket = (backendUrl: string, userId: string) => {
       socketRef.current?.disconnect();
+      // The same backend also forwards Groq/ElevenLabs calls (keys stay on the server)
+      setBackendUrl(backendUrl);
 
       const socket = io(backendUrl, {
         transports: ["websocket"],

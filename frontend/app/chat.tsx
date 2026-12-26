@@ -35,6 +35,7 @@ import { auth } from "../firebaseConfig";
 import {
   getPersona, saveSession, saveMessage, getMessages,
 } from "../utils/firestoreHelpers";
+import { groqChat, elevenLabsTTS } from "../utils/backendApi";
 import HamburgerMenu from "../components/HamburgerMenu";
 import ScreenWrapper from "../components/ScreenWrapper";
 import * as ImagePicker from "expo-image-picker";
@@ -43,8 +44,8 @@ import * as VideoThumbnails from "expo-video-thumbnails";
 // ─────────────────────────────────────────────────────────────────────────────
 // API Keys
 // ─────────────────────────────────────────────────────────────────────────────
-const GROQ_API_KEY = process.env.EXPO_PUBLIC_GROQ_API_KEY;
-const ELEVENLABS_API_KEY = process.env.EXPO_PUBLIC_ELEVENLABS_API_KEY;
+// None in the app. Groq and ElevenLabs calls go through the backend
+// (utils/backendApi.ts), which holds the keys server-side.
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -227,21 +228,11 @@ async function speakWithElevenLabs(
   if (!voiceId) return null;
   try {
     // POST to ElevenLabs TTS endpoint with turbo model for low latency
-    const res = await fetch(
-      `https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "xi-api-key": ELEVENLABS_API_KEY,
-        },
-        body: JSON.stringify({
+    const res = await elevenLabsTTS(voiceId, {
           text,
           model_id: "eleven_turbo_v2_5",
           voice_settings: { stability: 0.5, similarity_boost: 0.75 },
-        }),
-      }
-    );
+        });
 
     if (!res.ok) {
       const errText = await res.text().catch(() => "");
@@ -301,13 +292,7 @@ async function analyzePhotoWithGroq(photoUri: string): Promise<string> {
     });
 
     // Build the vision request with a single image_url block
-    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${GROQ_API_KEY}`,
-      },
-      body: JSON.stringify({
+    const res = await groqChat({
         model: "qwen/qwen3.6-27b", // was meta-llama/llama-4-scout-17b-16e-instruct, deprecated (shutdown 07/17/26)
         max_tokens: 300,
         messages: [
@@ -329,8 +314,7 @@ async function analyzePhotoWithGroq(photoUri: string): Promise<string> {
             ],
           },
         ],
-      }),
-    });
+      });
 
     console.log("Groq vision (photo): response status =", res.status);
     const data = await res.json();
@@ -407,13 +391,7 @@ async function analyzeVideoWithGroq(videoUri: string, durationMs: number): Promi
       },
     }));
 
-    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${GROQ_API_KEY}`,
-      },
-      body: JSON.stringify({
+    const res = await groqChat({
         model: "qwen/qwen3.6-27b", // was meta-llama/llama-4-scout-17b-16e-instruct, deprecated (shutdown 07/17/26)
         max_tokens: 300,
         messages: [
@@ -428,8 +406,7 @@ async function analyzeVideoWithGroq(videoUri: string, durationMs: number): Promi
             ],
           },
         ],
-      }),
-    });
+      });
 
     console.log("Groq vision (video): response status =", res.status);
     const data = await res.json();
@@ -1147,13 +1124,7 @@ React as ${persona.personaName || "yourself"} would. Stay completely in characte
         // ── Groq cloud API ──────────────────────────────────────────────────
         // Works on any network. Uses the full system prompt + conversation history.
         // Model: openai/gpt-oss-120b (was llama-3.3-70b-versatile, deprecated, shutdown 08/16/26)
-        const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Authorization": `Bearer ${GROQ_API_KEY}`,
-          },
-          body: JSON.stringify({
+        const response = await groqChat({
             model: "openai/gpt-oss-120b",
             temperature: persona.temperature ?? 0.8,
             messages: [
@@ -1166,8 +1137,7 @@ React as ${persona.personaName || "yourself"} would. Stay completely in characte
               { role: "user", content: llmUserContent }, // current message
             ],
             max_tokens: 300,
-          }),
-        });
+          });
         const data = await response.json();
         botReply = data.choices?.[0]?.message?.content || "hmm give me a sec...";
 

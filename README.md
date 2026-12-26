@@ -88,8 +88,11 @@ Wraps the whole app (Expo Router root layout) and owns the persistent Socket.IO 
 ```
 EmpathAI/
   backend/
-    main.py                       ← stress-event backend (FastAPI + Socket.IO)
-    requirements.txt               ← fastapi, uvicorn, python-socketio (no secrets needed — see note below)
+    main.py                       ← stress-event backend (FastAPI + Socket.IO) + Groq/ElevenLabs proxy
+    requirements.txt               ← fastapi, uvicorn, python-socketio, httpx, python-dotenv
+    requirements-dev.txt           ← adds pytest
+    .env.example                   ← template for backend/.env (API keys, git-ignored)
+    tests/test_api_proxy.py        ← proxy tests (no real network calls)
   frontend/
     app/
       _layout.tsx
@@ -105,10 +108,11 @@ EmpathAI/
       ScreenWrapper.tsx
     utils/
       firestoreHelpers.ts          ← all Firestore read/write functions
+      backendApi.ts                ← Groq / ElevenLabs calls, routed through the backend
     firebaseConfig.js               ← Firebase project config + exports (auth, db, storage)
 ```
 
-> 💡 `backend/` no longer needs a `.env` file or any API key. It used to call Groq to generate the stress-trigger opening message; that's now a small pool of fixed, pre-written messages selected by stress level (see [Stress Detection Pipeline](#stress-detection-pipeline)), so there's nothing left in this file that needs a secret.
+> 🔑 **API keys live only in `backend/.env`.** The stress-trigger opening message needs no key (it's a small pool of fixed messages, see [Stress Detection Pipeline](#stress-detection-pipeline)). But every Groq call (chat, photo and video description, persona polishing) and every ElevenLabs call (voices, text-to-speech) now goes through the backend's `/api/...` endpoints, which add the keys server-side. Earlier versions put the keys in `EXPO_PUBLIC_` variables, which Expo bundles into the APK, so anyone with the app could extract them. See [API keys](#api-keys-groq-elevenlabs).
 
 `firestoreHelpers.ts` exports:
 ```typescript
@@ -253,6 +257,39 @@ uvicorn main:socket_app --host 0.0.0.0 --port 8000
 `--host 0.0.0.0` is required (not `127.0.0.1`) — the phone connects to this server over the LAN, and binding to localhost only would make it unreachable from another device.
 
 > ⚠️ **Network constraint:** the stress detection hardware, this backend, and the phone running the app must all be on the **same local network**. There is currently no internet-facing deployment — this is a known limitation, not yet on the roadmap to fix.
+
+### API keys (Groq, ElevenLabs)
+
+```bash
+cd backend
+cp .env.example .env        # then put your keys in .env
+```
+
+`backend/.env`:
+```
+GROQ_API_KEY=...
+ELEVENLABS_API_KEY=...
+```
+
+The app sends Groq and ElevenLabs requests to this backend (the same **Stress Backend URL** set on the persona screen), and the backend forwards them with the keys attached:
+
+| Endpoint | Forwards to |
+|---|---|
+| `POST /api/groq/chat` | Groq chat completions (text and vision) |
+| `POST /api/tts/{voice_id}` | ElevenLabs text-to-speech, returns MP3 bytes |
+| `GET /api/voices` | ElevenLabs voice list |
+
+Safeguards: only the two Groq models the app uses are accepted, `max_tokens` is capped at 1024, and voice IDs must be alphanumeric. If a key is missing, the endpoint returns a clear `500` naming it.
+
+**Trade-off:** Groq replies and voice now need the backend to be reachable, like the stress trigger already does. Before, Groq worked on any network because the key was inside the app, which was exactly the security problem. Deploying the backend publicly would remove this limitation.
+
+Run the backend tests (the outgoing HTTP calls are mocked, so no keys or network are needed):
+
+```bash
+cd backend
+pip install -r requirements-dev.txt
+python -m pytest -q
+```
 
 ### Stress Backend URL — how to find it and set it
 
