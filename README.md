@@ -6,6 +6,20 @@ The core idea is to make mental health support **proactive rather than reactive*
 
 The project also includes a research pipeline: an LLM fine-tuned on physiological and EMA (Ecological Momentary Assessment) data for stress-aware, empathetic responses. A sub-project, **StressEMA SurveyApp**, collects the ground-truth EMA labels used to train that model.
 
+![EmpathAI screens: landing, persona builder, stress popup, stress-triggered conversation, history](docs/overview.png)
+
+**Design report:** [docs/EmpathAI_Design_Report.pdf](docs/EmpathAI_Design_Report.pdf) covers the architecture, every screen, the proactive stress-trigger flow, the two model paths, the GPU model diagnosis, data design, the API key proxy and testing.
+
+### Screenshots
+
+Taken from development builds during the internship.
+
+| Sign in | Persona builder | Model provider | New chat |
+|---|---|---|---|
+| ![Sign in](docs/screenshots/01-login.jpg) | ![Persona builder](docs/screenshots/03-persona.jpg) | ![LLM provider and server URLs](docs/screenshots/04-llm-provider.jpg) | ![New chat with voice and camera tips](docs/screenshots/05-new-chat.jpg) |
+| **Stress popup** | **Stress-triggered conversation** | **Chat history** | **Diary** |
+| ![High stress detected popup](docs/screenshots/06-stress-popup.jpg) | ![Conversation that began with a stress trigger, with voice replies](docs/screenshots/12-stress-conversation.jpg) | ![Chat history](docs/screenshots/08-history.jpg) | ![New diary entry](docs/screenshots/09-diary-entry.jpg) |
+
 ---
 
 ## Team
@@ -93,6 +107,11 @@ EmpathAI/
     requirements-dev.txt           ← adds pytest
     .env.example                   ← template for backend/.env (API keys, git-ignored)
     tests/test_api_proxy.py        ← proxy tests (no real network calls)
+  docs/
+    EmpathAI_Design_Report.pdf     ← design and implementation report
+    report/empathai_report.tex     ← LaTeX source of the report
+    overview.png                   ← five-screen overview shown at the top
+    screenshots/                   ← app screenshots from development builds
   frontend/
     app/
       _layout.tsx
@@ -429,7 +448,7 @@ A native Android app used to collect ground-truth stress labels (via EMA surveys
 | GPU LLM — conversation history | ❌ Not supported | Model was only fine-tuned on single-turn pairs; needs retraining, not a server fix |
 | GPU LLM — persona injection | ❌ Not supported | Same reason — pending TA discussion |
 | Stress detection — same network only | ⚠️ | No internet-facing deployment built yet |
-| API keys hardcoded | ⚠️ Partially fixed | `backend/main.py` no longer needs any API key (Groq call removed, see Stress Detection Pipeline). Groq/ElevenLabs keys in `chat.tsx`/`persona.tsx` (frontend) should still be moved to environment variables, and any key that was ever committed to this public repo should be rotated, not just gitignored going forward — gitignore alone doesn't remove it from git history |
+| API keys in the app | ✅ Fixed (rotation pending) | Groq/ElevenLabs calls now go through the backend's `/api/...` proxy, which reads the keys from `backend/.env`; the app bundle contains no keys. Keys committed in earlier versions are still in git history and should be revoked, since `.gitignore` doesn't remove them from history |
 | Firestore rules — 30-day expiry | ⚠️ | Free-tier Firestore rules auto-expire; needs manual renewal in the console |
 | FCM push notifications | ❌ Planned (v1.0) | Currently the app must be open (or recently backgrounded) to receive a stress trigger via Socket.IO |
 

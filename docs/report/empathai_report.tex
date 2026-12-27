@@ -1,0 +1,304 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds}
+\usepackage{caption}
+\usepackage{float}
+\usepackage[hidelinks]{hyperref}
+\definecolor{codebg}{RGB}{246,247,249}
+\lstset{basicstyle=\ttfamily\small, backgroundcolor=\color{codebg}, frame=single, rulecolor=\color{black!15},
+  breaklines=true, columns=fullflexible, showstringspaces=false}
+\tikzset{box/.style={draw=black!60, rounded corners=3pt, fill=white, align=center, font=\small, minimum height=1.0cm, text width=3.1cm},
+  ext/.style={box, fill=black!4},
+  arr/.style={-{Stealth[length=2.2mm]}, thick, black!70}, lbl/.style={font=\scriptsize, fill=white, inner sep=1.5pt}}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\newcommand{\phone}[2]{\begin{minipage}[t]{0.235\textwidth}\centering\includegraphics[width=\linewidth]{../screenshots/#1}\\[2pt]{\small #2}\end{minipage}}
+
+\begin{document}
+\begin{titlepage}
+\centering
+\vspace*{3cm}
+{\Huge\bfseries EmpathAI\par}
+\vspace{0.4cm}
+{\Large A Proactive Emotional Support Chatbot for Android\par}
+\vspace{0.8cm}
+{\large Mobile Application Design and Implementation Report\par}
+\vspace{2.2cm}
+{\large Devanaboyina Saketh Ram\par}
+\vspace{0.2cm}
+Research Intern, Prof. Bivas Mitra's group\\
+Indian Institute of Technology Kharagpur\par
+\vspace{1.5cm}
+\url{https://github.com/sakethram2569/EmpathAI}\par
+\vfill
+{\large May -- July 2026 (report December 2026)\par}
+\end{titlepage}
+
+\tableofcontents
+\newpage
+
+\section{Introduction}
+
+\subsection{Overview}
+EmpathAI is an Android emotional support chatbot developed under the supervision of Prof. Bivas
+Mitra at IIT Kharagpur. Its central idea is that support should be \emph{proactive}: instead of
+waiting for a user to open the app, the system watches physiological signals from a wearable and,
+when it detects stress, reaches out with a gentle opening message and a personalised conversation.
+
+\subsection{Problem Statement}
+\begin{enumerate}
+  \item People under stress often do not seek help at the moment they need it most.
+  \item A single fixed chatbot personality does not suit everyone; users open up more to a voice and
+        tone they choose.
+  \item The research team needs to evaluate its own fine-tuned language model inside a real
+        application, alongside a reliable cloud model for everyday use.
+\end{enumerate}
+
+\subsection{Team and Scope of This Report}
+\begin{table}[H]
+\centering
+\begin{tabularx}{\textwidth}{@{}lL@{}}
+\toprule
+Member & Role \\
+\midrule
+Prof. Bivas Mitra & Supervisor \\
+Ms. Sudipa Garain, Ms. Tarannum Ara & PhD and MS scholars (model research) \\
+Devanaboyina Saketh Ram & the complete mobile application; GPU model server integration; API key proxy \\
+Aryan Sasane & stress detection pipeline (wearable, Jetson Nano classifier) and stress-event backend \\
+\bottomrule
+\end{tabularx}
+\end{table}
+This report covers the mobile application and the author's server-side work. The stress detection
+pipeline is described only as far as the app depends on it.
+
+\section{System Architecture}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[node distance=0.75cm and 0.8cm]
+  \node[ext] (wear) {Embrace Plus wearable\\EDA, HR, temperature};
+  \node[ext, below=of wear] (jet) {Jetson Nano\\stress classifier};
+  \node[ext, below=of jet] (flask) {\texttt{app.py} (Flask)\\forwards stress events};
+  \node[box, right=1.4cm of jet, text width=3.3cm] (be) {\texttt{backend/main.py}\\FastAPI + Socket.IO\\stress relay, key proxy};
+  \node[box, right=2.4cm of be, text width=3.0cm, minimum height=1.8cm] (app) {\textbf{EmpathAI app}\\React Native\\+ Expo};
+  \node[ext, above=1.0cm of app] (fb) {Firebase\\Auth, Firestore};
+  \node[ext, below=1.0cm of app] (gpu) {GPU server\\OpenLLaMA-7B + LoRA};
+  \node[ext, below=1.0cm of be] (cloud) {Groq, ElevenLabs\\cloud APIs};
+  \draw[arr] (wear) -- (jet);
+  \draw[arr] (jet) -- (flask);
+  \draw[arr] (flask.east) -- node[lbl, below right, pos=0.4]{HTTP} (be.south west);
+  \draw[arr] ([yshift=4mm]be.east) -- node[lbl, above]{\texttt{stress\_trigger}} ([yshift=4mm]app.west);
+  \draw[arr] ([yshift=-4mm]app.west) -- node[lbl, below]{\texttt{/api/...} calls} ([yshift=-4mm]be.east);
+  \draw[arr] (be) -- node[lbl, right]{keys added here} (cloud);
+  \draw[arr, <->] (app) -- (fb);
+  \draw[arr] (app) -- node[lbl, right]{HTTP} (gpu);
+  \begin{scope}[on background layer]
+    \node[draw=black!30, dashed, rounded corners, fit=(wear)(jet)(flask), inner sep=7pt, label={[font=\scriptsize\itshape, align=center]above:stress detection\\(teammate, separate repo)}] {};
+  \end{scope}
+\end{tikzpicture}
+\caption{EmpathAI components. Grey boxes are external services or a teammate's components.}
+\end{figure}
+
+The app talks to four back ends: Firebase for accounts and data; the stress backend for real-time
+stress events over Socket.IO, which also forwards all Groq and ElevenLabs calls; and the research
+GPU server for the fine-tuned model. The phone, the stress backend and the detection hardware must
+be on the same local network, since nothing is deployed publicly.
+
+\section{The Application}
+
+\subsection{Screens}
+\begin{table}[H]
+\centering
+\begin{tabularx}{\textwidth}{@{}lL@{}}
+\toprule
+Screen & Purpose \\
+\midrule
+\texttt{index.tsx} & email and password sign-in and sign-up (Firebase Authentication) \\
+\texttt{onboarding.tsx} & landing screen explaining the app \\
+\texttt{persona.tsx} & build the companion: name, how it addresses the user, goals, voice, creativity, model provider, server URLs \\
+\texttt{chat.tsx} & conversation with typing indicator, voice replies, photo and video notes \\
+\texttt{history.tsx} & past sessions, newest first, with stress badges; resume or multi-delete \\
+\texttt{diary.tsx} & private reflection entries, kept separate from chat \\
+\texttt{profile.tsx} & display name and password reset by email \\
+\texttt{\_layout.tsx} & navigation shell; owns the Socket.IO connection for stress triggers \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\phone{01-login.jpg}{(a) Sign in}\hfill
+\phone{02-home.jpg}{(b) Landing}\hfill
+\phone{03-persona.jpg}{(c) Persona builder}\hfill
+\phone{04-llm-provider.jpg}{(d) Model provider}
+\caption{Account, landing and persona screens (screenshots from development builds).}
+\end{figure}
+
+\subsection{Persona Builder}
+Users define who the chatbot is rather than receiving one fixed personality. The screen collects
+the companion's name, how it should address the user, what the user wants from conversations
+(casual chat, emotional support, practical advice and others), free-text context, an ElevenLabs
+voice with preview, and a creativity slider that sets the model's sampling temperature. Because
+users tend to write fragments (``funny, calm, likes movies''), \textbf{Polish \& Save} sends the
+fields to the language model once, at save time, to turn them into a clean system prompt that the
+user can review. The screen also holds the model provider choice and both server addresses, each
+with a \textbf{Test Connection} button, so a wrong address is caught before a conversation starts.
+Everything is stored in one Firestore document, \texttt{users/\{uid\}/persona/current}.
+
+\subsection{Chat}
+\begin{itemize}
+  \item \textbf{Pacing:} a typing indicator appears on send, and replies are delayed by
+        $\min(\max(60\,\text{ms} \times \text{words},\, 1.5\,\text{s}),\, 5\,\text{s})$ so they do not feel instant and mechanical.
+  \item \textbf{Two model paths:} the cloud path (Groq, \texttt{openai/gpt-oss-120b}) receives the
+        persona system prompt, the conversation history and the temperature; the GPU path sends only
+        the latest message (Section~\ref{sec:gpu}).
+  \item \textbf{Photo and video notes:} tap the camera for a photo, hold for a video of up to 15 s.
+        A vision model (\texttt{qwen/qwen3.6-27b}) turns the media into a text description, so the
+        conversation model only ever receives text and both model paths work the same way.
+  \item \textbf{Voice:} every reply gets ElevenLabs speech (\texttt{eleven\_turbo\_v2\_5}), played
+        automatically or on tap depending on a header toggle.
+  \item \textbf{Persistence:} each message is written to Firestore as it is sent, so any session can
+        be resumed from History with its full context.
+\end{itemize}
+
+\begin{figure}[H]
+\centering
+\phone{05-new-chat.jpg}{(a) New chat}\hfill
+\phone{08-history.jpg}{(b) History}\hfill
+\phone{09-diary-entry.jpg}{(c) Diary entry}\hfill
+\phone{11-sidebar.jpg}{(d) Navigation}
+\caption{Chat, history, diary and navigation.}
+\end{figure}
+
+\subsection{History and Diary}
+History lists sessions newest first with the date, companion name and a badge when a session was
+started by a stress trigger; tapping opens a read-only view with an option to continue, and a long
+press selects several sessions to delete. The diary asks three reflective questions about the day's
+interactions. It is deliberately separate from chat, because journaling and conversation are
+different activities and mixing them would make both harder to review.
+
+\section{Proactive Stress Triggers}
+
+\begin{enumerate}
+  \item The wearable streams physiological signals; a classifier on the Jetson Nano predicts the stress level.
+  \item When the predicted level changes, the detection service forwards it to the stress backend.
+  \item The backend picks a short opening message from a fixed set for that level (for example,
+        ``Hey, I can tell things feel heavy right now. Are you alright?'') and emits a
+        \texttt{stress\_trigger} event over Socket.IO.
+  \item The app, connected since login, shows ``High stress detected'' with \textbf{Yes, let's talk}
+        and \textbf{Not now}. Choosing to talk opens a new chat that begins with the opening message.
+\end{enumerate}
+
+\begin{figure}[H]
+\centering
+\phone{06-stress-popup.jpg}{(a) Stress popup}\hspace{0.6cm}
+\phone{07-stress-opening-message.jpg}{(b) Companion reaches out}\hspace{0.6cm}
+\phone{12-stress-conversation.jpg}{(c) The conversation continues}
+\caption{A stress trigger in the app: the popup, the opening message, and a conversation with voice replies (development builds; the opening lines have since been revised).}
+\end{figure}
+
+The socket lives in the root layout, so a trigger arrives whichever screen is open. If the user is
+already in chat, the popup is suppressed: interrupting a conversation with an alert would be
+counter-productive. Because the socket handler is registered once, it reads the current screen
+from a ref that mirrors the router path, so it always sees the live screen rather than the screen
+that was open at connection time. Changing the backend address on the persona screen reconnects
+the socket immediately.
+
+\section{Language Model Integration}
+\label{sec:gpu}
+
+\subsection{Provider Choice}
+The provider is a user setting rather than a constant: the cloud model is reliable for everyday use,
+while the research team needs to evaluate its own model in the real app. The research model is
+OpenLLaMA-7B with a LoRA adapter fine-tuned on the ExTES emotional-support dataset, served from the
+IIT Kharagpur GPU cluster through FastAPI.
+
+\subsection{Diagnosing the Research Model's Output}
+The first history-aware server produced hallucinated scenarios, raw training artifacts and
+inconsistent answers, although the same checkpoint behaved well when run interactively. The cause
+was in the server, not the model:
+\begin{itemize}
+  \item it built prompts in a layout the model never saw in training, adding a
+        ``\texttt{\#\#\# Conversation so far:}'' header and removing blank lines that the training
+        format contained;
+  \item it fed every generated reply, including broken ones, back in as history, so errors
+        compounded turn after turn.
+\end{itemize}
+The working server (\texttt{api\_server1.py}) calls the checkpoint's own proven generation function
+and sends no history, so the prompt can never drift from the trained format. An experimental server
+(\texttt{api\_server2.py}) places prior turns inside the existing input field; it handles
+self-contained follow-ups but not short contextual questions, because the model was fine-tuned only
+on single-turn pairs. True multi-turn memory and persona conditioning therefore require retraining
+on multi-turn data, not further server changes.
+
+\section{Data Design}
+\begin{lstlisting}
+users/{userId}/
+  persona/current            persona fields, provider, temperature, URLs, updatedAt
+  sessions/{sessionId}/      session details, startedAt
+    messages/{messageId}     role (user | assistant), content, timestamp
+  diary/{entryId}            title, q1, q2, q3
+\end{lstlisting}
+All data is scoped to the signed-in user's id. The persona is a single document because a user has
+exactly one active persona.
+
+\section{Security: Keeping API Keys Off the Phone}
+The first versions called Groq and ElevenLabs directly from the app with keys in
+\texttt{EXPO\_PUBLIC\_} variables. Expo builds those values into the app bundle, so anyone with the
+APK could extract them. All six such calls (chat, photo and video description, persona polishing,
+voice list, voice preview and speech) now go to three endpoints on the backend, which add the keys
+from a server-side \texttt{.env} file:
+
+\begin{table}[H]
+\centering
+\begin{tabularx}{\textwidth}{@{}lL@{}}
+\toprule
+Endpoint & Safeguard \\
+\midrule
+\texttt{POST /api/groq/chat} & only the two models the app uses are accepted; \texttt{max\_tokens} is capped at 1024 \\
+\texttt{POST /api/tts/\{voice\_id\}} & voice ids must be alphanumeric \\
+\texttt{GET /api/voices} & a missing key returns a clear error naming it \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The trade-off is that cloud replies and voice, like stress triggers, now need the backend to be
+reachable. Keys committed in earlier versions remain in the repository history and should be revoked.
+
+\section{Testing}
+\begin{itemize}
+  \item \textbf{Backend proxy:} 7 pytest tests replace the outgoing HTTP client with a mock and check
+        that the server key is attached, unused models are rejected, \texttt{max\_tokens} is capped,
+        audio bytes pass through, unsafe voice ids are rejected, the voice list is forwarded and a
+        missing key gives a clear error. No network or real keys are needed.
+  \item \textbf{Type checking:} the TypeScript compiler (\texttt{tsc --noEmit}) reports no new errors
+        from the proxy change.
+  \item \textbf{In-app checks:} both server addresses have connection tests on the persona screen.
+\end{itemize}
+
+\section{Limitations and Future Scope}
+\subsection{Limitations}
+\begin{itemize}
+  \item The research model has no conversation memory or persona conditioning (single-turn fine-tuning).
+  \item Stress triggers need the phone, backend and detection hardware on one local network, and the
+        app must be open or recently backgrounded to receive them.
+  \item Photo upload for the bot avatar is disabled pending a Firebase plan upgrade.
+  \item Free-tier Firestore security rules expire and must be renewed manually.
+\end{itemize}
+\subsection{Future Scope}
+\begin{itemize}
+  \item Retrain the research model on multi-turn, persona-conditioned dialogue.
+  \item Feed the live stress level into the conversation instead of suppressing it during chat.
+  \item Deploy the backend publicly and use push notifications (FCM) for triggers.
+\end{itemize}
+\end{document}
